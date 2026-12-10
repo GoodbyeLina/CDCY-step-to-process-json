@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -140,6 +141,30 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             run_stage([sys.executable, '-c', 'import time; time.sleep(10)'],
                       self.inputs, Path(self.temp.name)/'timeout.log', 0.1)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('CDCY_TEST_ASITUS') == '1',
+                         'Set CDCY_TEST_ASITUS=1 for installed Windows Analysis Situs integration')
+    def test_powershell_51_and_7_real_pipeline(self):
+        import shutil
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+        from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+        from OCP.IFSelect import IFSelect_RetDone
+        writer = STEPControl_Writer()
+        writer.Transfer(BRepPrimAPI_MakeCylinder(5, 20).Shape(), STEPControl_AsIs)
+        self.assertEqual(writer.Write(str(self.inputs/'compat.step')), IFSelect_RetDone)
+        (self.inputs/'invalid.stp').write_text('invalid STEP compatibility test')
+        for shell_name in ('powershell', 'pwsh'):
+            shell = shutil.which(shell_name)
+            self.assertIsNotNone(shell)
+            with self.subTest(shell=shell_name), redirect_stdout(io.StringIO()):
+                result = run_batch(self.inputs, self.output, executable=Path('F:/Program Files/ASitus/asiExe.exe'),
+                                   pwsh=shell, reviews=self.reviews, force=True, timeout=30,
+                                   engine_key='real-powershell-compatibility')
+                self.assertEqual(result['counts']['processed'], 1, result['items'])
+                self.assertEqual(result['counts']['failed'], 1, result['items'])
+                data = json_read(self.output/'models/compat.step.json')
+                self.assertTrue(data['shape_valid'])
+                self.assertEqual(data['manufacturing']['features'][0]['type'], 'cylindrical_shaft_segment')
 
 
 if __name__ == '__main__':

@@ -58,6 +58,8 @@ Analysis Situs 候选面识别：
 - 处理失败会移除本程序此前生成的该件旧结果，避免把旧数据当作本次成功；不覆盖不属于本批次的已有文件。输入中移除的模型不再列入本次汇总，其历史输出不自动清理，消费结果应以本次汇总中的成功项为准。
 - 批处理结束：有失败项时返回码为 1，启动配置错误为 2；成功处理不等于所有特征均已识别，仍须检查 `needs_review` 和 `partial_feature_coverage`。
 
+支持 Windows PowerShell 5.1 与 PowerShell 7。临时 Tcl 脚本明确采用 UTF-8 无 BOM，避免旧版 PowerShell 默认 BOM 导致 `invalid command name "ï»¿set"`。可在安装了 Analysis Situs 的本机设置 `$env:CDCY_TEST_ASITUS='1'` 后运行上述测试，额外验证两个 PowerShell 宿主的真实整流程。
+
 人工确认独立保存在 `data/reviews/<STEP文件名>.review.json`，提取时自动加载，也可用 `--review` 指定文件。目前支持单面内圆角确认：记录源 STEP 的 SHA-256、Analysis Situs 面编号、几何指纹、半径和用户确认依据。文件、几何、候选对应关系或半径不一致时拒绝套用。已确认特征标记 `human_confirmed`，与自动验证分开统计，不补造设计公差。记录属于本地生产数据，按现有 `.gitignore` 不上传；请随原始资料保留。
 
 本工作区采用固定目录，优先更新已有文件，避免每次编程或运行产生一套新文件。开发时遵守 [AGENTS.md](AGENTS.md)。
