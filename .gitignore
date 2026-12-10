@@ -1,0 +1,25 @@
+# Local inputs, generated results, environments and third-party installations
+/data/
+/work/
+/tools/
+/references/
+/deliverables/
+/.venv/
+/.ruff_cache/
+/.dsh-acl-repair/
+
+# Legacy production-specific notes
+/docs/执行提示词_*
+
+# Python and local configuration
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini
