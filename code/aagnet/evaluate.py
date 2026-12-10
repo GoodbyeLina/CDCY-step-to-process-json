@@ -52,6 +52,18 @@ TYPE_ZH = {'through_hole':'圆通孔','internal_fillet':'内圆角','external_fi
            'conical_chamfer':'圆锥倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
            'external_cylindrical_flange':'凸缘外圆','drill_point_blind_hole':'钻尖锥底盲孔',
            'through_obround_slot':'长圆通槽','cylindrical_shaft_segment':'圆柱轴段'}
+STATUS_ZH = {'geometry_checks_passed':'几何检查通过（试验）','needs_review':'待人工复核',
+             'hole_label_rejected':'孔标签已拒绝，外圆用途待复核','raw_neural_prediction':'原始网络建议'}
+REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验证该非孔特征',
+             'no_verified_inner_cylindrical_wall':'缺少可验证的内圆柱孔壁',
+             'coaxial_diameter_step_requires_compound_feature_review':'存在同轴变径台阶，需按复合特征核对',
+             'outer_material_side_disagrees_with_hole':'内外采样证明是外圆，拒绝孔标签',
+             'blind_bottom_not_an_exclusive_complete_disk':'盲孔底面不是该孔独占的完整圆盘',
+             'incomplete_or_intersected_cylinder_wall':'圆柱壁不完整或与其他结构相交',
+             'non_circular_wall_boundary':'孔壁有非圆形边界','end_ring_not_complete':'端部圆周不完整',
+             'end_condition_unresolved':'端部开闭状态未确定',
+             'not_a_simple_open_or_flat_bottom_hole':'不能验证为简单通孔或平底盲孔',
+             'wall_boundary_not_at_axial_end':'边界未位于推定轴向端部'}
 
 
 def sha(path):
@@ -128,11 +140,14 @@ def compare(data,prediction,source):
                      'expected_broad_class':expected,
                      'evaluation_scope':'broad_class_and_instance' if expected else 'no_direct_dataset_class; descriptive_only',
                      'face_predictions':[{ 'geometry_face_id':i,'analysis_situs_face_id':inverse_situs.get(i),
-                         'class':lookup[i]['predicted_class'],'score':lookup[i]['top3'][0]['score']} for i in sorted(ids)],
+                         'class':lookup[i]['predicted_class'],'score':lookup[i].get('decision_score',lookup[i]['top3'][0]['score']),
+                         'decision_source':lookup[i].get('decision_source','neural_prediction')} for i in sorted(ids)],
                      'face_correct':sum(lookup[i]['predicted_class']==expected for i in ids) if expected else None,
                      'face_total':len(ids) if expected else None,
                      'exact_group_match':bool(exact) if expected else None,
                      'exact_group_and_class_match':any(p['class']==expected for p in exact) if expected else None,
+                     'geometry_checked_match':any(p['class']==expected and p.get('status')=='geometry_checks_passed' for p in exact) if expected else None,
+                     'matching_group_statuses':[p.get('status','raw_neural_prediction') for p in exact],
                      'best_instance_iou':max(map(iou,overlapping),default=0) if expected else None,
                      'overlapping_predictions':[{'id':p['id'],'class':p['class'],
                          'analysis_situs_face_ids':p['analysis_situs_face_ids'],'iou':iou(p)} for p in overlapping]})
@@ -153,6 +168,7 @@ def metrics(rows):
             'face_agreement':correct/total if total else None,
             'exact_group_matches':sum(r['exact_group_match'] for r in supported),
             'exact_group_and_class_matches':sum(r['exact_group_and_class_match'] for r in supported),
+            'geometry_checked_matches':sum(bool(r.get('geometry_checked_match')) for r in supported),
             'interpretation':'Agreement/recall on known partial references only; not whole-part accuracy or precision.'}
 
 
@@ -161,13 +177,24 @@ def report(summary,path):
     manual = summary['human_reference_metrics']; auto = summary['automatic_reference_metrics']
     content = ['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>AAGNet 十模型试验</title>',
         '<style>body{font:16px/1.65 "Microsoft YaHei",sans-serif;max-width:1300px;margin:32px auto;padding:0 24px;color:#202932;background:#fafafa}table{border-collapse:collapse;width:100%;font-size:14px;margin:12px 0 30px}th,td{border:1px solid #d6dce2;padding:9px;text-align:left;vertical-align:top}th{background:#e8eff6}.ok{color:#137333}.bad{color:#b3261e}.note{background:#fff3d8;padding:16px}summary{cursor:pointer;font-weight:bold}a{color:#145da0}</style>',
-        '<h1>AAGNet · MFInstSeg 预训练模型：首轮十零件试验</h1>',
+        '<h1>'+esc(summary.get('title','AAGNet · MFInstSeg 预训练模型：首轮十零件试验'))+'</h1>',
         '<p class="note">独立试验，不覆盖生产 JSON。人工参考只覆盖已确认特征，并非整件完整标注。孔径、深度、公差不由本网络预测；分数是未经校准的模型输出。特征类别只作大类映射；无直接类别的结构不计入正确率。没有完整真值，不能计算全零件准确率或新增预测的精确率。</p>',
         f'<p>成功 {summary["successful_models"]}/{len(summary["models"])} 件；原模型、人工确认和生产 JSON 完整性：{esc(summary["production_integrity"])}</p>',
         '<h2>已知参考上的比较</h2><table><tr><th>参考来源</th><th>可比较特征</th><th>面类别一致</th><th>组成面完全相同</th><th>组成面及类别均一致</th><th>无直接类别</th></tr>']
     for name,m in [('人工确认',manual),('现有程序自动验证（不等于独立人工真值）',auto)]:
         content.append(f'<tr><td>{name}</td><td>{m["class_mappable_features"]}</td><td>{m["matching_face_evaluations"]}/{m["known_face_evaluations"]}</td><td>{m["exact_group_matches"]}</td><td>{m["exact_group_and_class_matches"]}</td><td>{m["no_direct_class_features"]}</td></tr>')
-    content.append('</table><h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换 AI 面类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
+    content.append('</table>')
+    if 'baseline_metrics' in summary:
+        content.append('<h2>同一参考下：原始预测 → 几何约束后</h2><table><tr><th>对照</th><th>面类别一致</th><th>分组及类别一致</th><th>其中通过几何检查</th></tr>')
+        for key,label in [('human_reference_metrics','人工确认参考'),('automatic_reference_metrics','程序验证参考（非独立真值）')]:
+            b=summary['baseline_metrics'][key]; a=summary[key]
+            content.append(f'<tr><td>{label}</td><td>{b["matching_face_evaluations"]}/{b["known_face_evaluations"]} → {a["matching_face_evaluations"]}/{a["known_face_evaluations"]}</td><td>{b["exact_group_and_class_matches"]}/{b["class_mappable_features"]} → {a["exact_group_and_class_matches"]}/{a["class_mappable_features"]}</td><td>{a["geometry_checked_matches"]}</td></tr>')
+        safety=summary['known_external_surface_safety']
+        content.append(f'</table><p>人工确认的凸缘外圆面被标为孔：{safety["before_hole_labels"]} → {safety["after_hole_labels"]}（共{safety["known_faces"]}面）。外圆只改为外圆柱面，不自动推断凸缘/轴段。原始预测文件完整性：{esc(summary["baseline_integrity"])}。</p><p class="note">本轮没有重新训练网络。对同一原始预测进行几何约束重跑；约束算法不读取人工特征答案。“候选组匹配”与“几何检查通过”分开统计。仍待复核的候选即使分组一致也不自动通过；本批次用于开发，不能替代新的独立测试集。</p>')
+        if 'constraint_status_counts' in summary:
+            counts=summary['constraint_status_counts']
+            content.append(f'<p>当前试验输出：{counts.get("geometry_checks_passed",0)}个简单孔通过几何检查，{counts.get("needs_review",0)}组仍待复核，{counts.get("hole_label_rejected",0)}组已拒绝孔标签。拆开错误合并组会增加候选数量，不等于识别出更多正确特征，也不表示全部人工工作已减少。</p>')
+    content.append('<h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换原始/约束后类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
     viewer_data = []
     for model_index,model in enumerate(summary['models']):
         content.append(f'<details open><summary>{esc(model["source_filename"])}</summary>')
@@ -175,41 +202,58 @@ def report(summary,path):
             content.append(f'<p class="bad">{esc(model["error"])}</p></details>'); continue
         content.append(f'<p>面映射 {model["mapped_faces"]} 个；预测实例 {model["predicted_instances"]} 个；<a href="models/{esc(model["output_filename"])}">查看试验 JSON</a></p>')
         prediction = read(path.parent/'models'/model['output_filename'])
+        baseline_prediction = read(model['baseline_file']) if model.get('baseline_file') else None
         viewer_data.append({'index':model_index,'mesh':prediction['preview_mesh'],
             'face_classes':{f['geometry_face_id']:f['predicted_class'] for f in prediction['faces']},
+            'raw_face_classes':{f['geometry_face_id']:f['predicted_class'] for f in (baseline_prediction or prediction)['faces']},
             'face_situs':{f['geometry_face_id']:f['analysis_situs_face_id'] for f in prediction['faces']},
             'groups':[{'label':f'参考 {r["reference_id"]} {TYPE_ZH.get(r["reference_type"],r["reference_type"])}',
                        'faces':r['geometry_face_ids']} for r in model['comparison']]+
-                     [{'label':f'AI {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in prediction['features']]})
-        content.append(f'<select class="groups" data-index="{model_index}"><option value="">AI 面类别着色</option></select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号和预测类别。</p>')
-        content.append('<table><tr><th>参考特征</th><th>来源</th><th>Situs 面号</th><th>参考大类</th><th>逐面预测：面号 / 类别 / 分数</th><th>实例分组与类别</th></tr>')
+                     [{'label':f'当前 {p["id"]} {p["class"]} · {STATUS_ZH.get(p.get("status"),p.get("status","原始预测"))}','faces':p['geometry_face_ids']} for p in prediction['features']]+
+                     ([{'label':f'原始 AI {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in baseline_prediction['features']] if baseline_prediction else [])})
+        content.append(f'<select class="groups" data-index="{model_index}"><option value="">当前面类别着色</option><option value="raw">原始 AI 面类别着色</option></select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号和预测类别。几何修正没有神经网络分数，显示为 —。</p>')
+        content.append('<table><tr><th>参考特征</th><th>来源</th><th>Situs 面号</th><th>参考大类</th><th>逐面当前类别：面号 / 类别 / 神经分数</th><th>原始分组及类别</th><th>当前分组、类别与复核状态</th></tr>')
+        baseline_rows={r['reference_id']:r for r in model.get('baseline_comparison',model['comparison'])}
         for r in model['comparison']:
             expected = r['expected_broad_class']
             verdict = '无直接类别，未计分' if not expected else ('完全一致' if r['exact_group_and_class_match'] else f'不一致；最佳组成面 IoU {r["best_instance_iou"]:.2f}')
-            preds = '<br>'.join(esc(f'{p["analysis_situs_face_id"]} / {p["class"]} / {p["score"]:.3f}') for p in r['face_predictions'])
-            content.append(f'<tr><td>{esc(r["reference_id"])} {esc(TYPE_ZH.get(r["reference_type"],r["reference_type"]))}</td><td>{"人工确认" if r["reference_status"]=="human_confirmed" else "程序验证"}</td><td>{esc(r["analysis_situs_face_ids"])}</td><td>{esc(expected or "—")}</td><td>{preds}</td><td>{esc(verdict)}</td></tr>')
-        content.append('</table></details>')
+            preds = '<br>'.join(esc(f'{p["analysis_situs_face_id"]} / {p["class"]} / '+('—' if p['score'] is None else f'{p["score"]:.3f}')) for p in r['face_predictions'])
+            before=baseline_rows[r['reference_id']]
+            original='无直接类别，未计分' if not expected else '一致' if before['exact_group_and_class_match'] else '不一致'
+            states=', '.join(STATUS_ZH.get(s,s) for s in r.get('matching_group_statuses',[])) or '待核对'
+            content.append(f'<tr><td>{esc(r["reference_id"])} {esc(TYPE_ZH.get(r["reference_type"],r["reference_type"]))}</td><td>{"人工确认" if r["reference_status"]=="human_confirmed" else "程序验证"}</td><td>{esc(r["analysis_situs_face_ids"])}</td><td>{esc(expected or "—")}</td><td>{preds}</td><td>{esc(original)}</td><td>{esc(verdict)}<br>{esc(states)}</td></tr>')
+        content.append('</table>')
+        if 'constraints' in prediction:
+            content.append('<details><summary>查看全部当前候选及复核原因（含未标注区域）</summary><table><tr><th>定位</th><th>候选</th><th>Situs 面号</th><th>状态</th><th>原因</th></tr>')
+            for candidate_index,p in enumerate(prediction['features']):
+                reasons='；'.join(REASON_ZH.get(r,r) for r in p.get('issues',[])) or '同轴、连通、朝向及简单孔边界检查通过'
+                group_index=len(model['comparison'])+candidate_index
+                content.append(f'<tr><td><button class="group-pick" data-viewer="{model_index}" data-group="{group_index}">定位面组</button></td><td>{esc(p["id"])} {esc(p["class"])}</td><td>{esc(p["analysis_situs_face_ids"])}</td><td>{esc(STATUS_ZH.get(p.get("status"),p.get("status")))}</td><td>{esc(reasons)}</td></tr>')
+            content.append('</table></details>')
+        content.append('</details>')
     content.append('<script type="application/json" id="viewer-data">'+json.dumps(viewer_data,ensure_ascii=False).replace('<','\\u003c')+'</script>')
     content.append(r'''<script>
 const palette=['#d28548','#4393c3','#8e63b7','#d45d72','#429d78','#b59135','#5872c1','#c05b9b','#6b9e45','#c27b43','#6e74a7','#ac8a59','#1a9f9a','#a66cbd','#bf6b68','#5a93ab','#d79a35','#a76c3a','#5980bd','#ba5590','#75a24c','#cf7152','#6f8f72','#8a65cb','#b4bec8'];
 const classes=['chamfer','through_hole','triangular_passage','rectangular_passage','6sides_passage','triangular_through_slot','rectangular_through_slot','circular_through_slot','rectangular_through_step','2sides_through_step','slanted_through_step','Oring','blind_hole','triangular_pocket','rectangular_pocket','6sides_pocket','circular_end_pocket','rectangular_blind_slot','v_circular_end_blind_slot','h_circular_end_blind_slot','triangular_blind_step','circular_blind_step','rectangular_blind_step','round','stock'];
+classes.push('external_cylinder','unresolved_hole_candidate');palette.push('#e68b32','#c64e63');
 const records=JSON.parse(document.querySelector('#viewer-data').textContent);
+document.querySelectorAll('.group-pick').forEach(b=>b.addEventListener('click',()=>{let s=document.querySelector('select[data-index="'+b.dataset.viewer+'"]');s.value=b.dataset.group;s.dispatchEvent(new Event('change'));s.scrollIntoView({behavior:'smooth',block:'center'})}));
 for(const d of records){
  const c=document.querySelector('#view'+d.index),ctx=c.getContext('2d'),sel=document.querySelector('select[data-index="'+d.index+'"]');
  d.groups.forEach((g,i)=>{let o=document.createElement('option');o.value=i;o.textContent=g.label;sel.appendChild(o)});
- const used=[...new Set(Object.values(d.face_classes))];
+ const used=[...new Set([...Object.values(d.face_classes),...Object.values(d.raw_face_classes)])];
  for(const n of used){let p=document.createElement('div'),sw=document.createElement('span');sw.style.cssText='display:inline-block;width:14px;height:14px;margin-right:6px;background:'+palette[classes.indexOf(n)];p.appendChild(sw);p.appendChild(document.createTextNode(n));document.querySelector('#legend'+d.index).appendChild(p)}
  let pts=d.mesh.flatMap(f=>f.vertices),lo=[0,1,2].map(i=>Math.min(...pts.map(p=>p[i]))),hi=[0,1,2].map(i=>Math.max(...pts.map(p=>p[i]))),center=lo.map((v,i)=>(v+hi[i])/2),extent=Math.max(...hi.map((v,i)=>v-lo[i]));
  let yaw=-.65,pitch=.6,zoom=1,drag=null,moved=false,drawn=[];
  const project=p=>{let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2],xx=x*Math.cos(yaw)-y*Math.sin(yaw),yy=x*Math.sin(yaw)+y*Math.cos(yaw),depth=yy*Math.cos(pitch)+z*Math.sin(pitch),height=z*Math.cos(pitch)-yy*Math.sin(pitch),s=290/extent*zoom;return [c.width/2+xx*s,c.height/2-height*s,depth]};
- function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=sel.value===''?null:new Set(d.groups[Number(sel.value)].faces);
- for(const f of d.mesh){let v=f.vertices.map(project),color=selected?(selected.has(f.geometry_face_id)?'#f7bf35':'#b6c0ca'):palette[classes.indexOf(d.face_classes[f.geometry_face_id])];for(const tri of f.triangles){let p=tri.map(i=>v[i]);triangles.push({p,color,id:f.geometry_face_id,depth:p.reduce((s,v)=>s+v[2],0)/3})}}
+ function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=(sel.value===''||sel.value==='raw')?null:new Set(d.groups[Number(sel.value)].faces),activeClasses=sel.value==='raw'?d.raw_face_classes:d.face_classes;
+ for(const f of d.mesh){let v=f.vertices.map(project),color=selected?(selected.has(f.geometry_face_id)?'#f7bf35':'#b6c0ca'):palette[classes.indexOf(activeClasses[f.geometry_face_id])]||'#b4bec8';for(const tri of f.triangles){let p=tri.map(i=>v[i]);triangles.push({p,color,id:f.geometry_face_id,depth:p.reduce((s,v)=>s+v[2],0)/3})}}
  triangles.sort((a,b)=>a.depth-b.depth);drawn=triangles;
  for(const t of triangles){let p=t.p;ctx.beginPath();ctx.moveTo(p[0][0],p[0][1]);ctx.lineTo(p[1][0],p[1][1]);ctx.lineTo(p[2][0],p[2][1]);ctx.closePath();ctx.fillStyle=t.color;ctx.fill();ctx.strokeStyle=t.color;ctx.lineWidth=.45;ctx.stroke()}}
  sel.addEventListener('change',draw);
  c.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY];moved=false;c.setPointerCapture(e.pointerId)});
  c.addEventListener('pointermove',e=>{if(!drag)return;let dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>1)moved=true;yaw+=dx*.009;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.009));drag=[e.clientX,e.clientY];draw()});
- c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · AI 预测 '+d.face_classes[hit.id]});
+ c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · 原始 '+d.raw_face_classes[hit.id]+' → 当前 '+d.face_classes[hit.id]});
  c.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.3,Math.min(4,zoom*Math.exp(-e.deltaY*.001)));draw()},{passive:false});
  draw();
 }
