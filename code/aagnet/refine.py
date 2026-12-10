@@ -86,7 +86,7 @@ def compound_context(ids,records):
     return found
 
 
-def constrain(geometry,shape,raw):
+def constrain(geometry,shape,raw,compound_holes=False):
     """Use only source geometry and raw network outputs; never production features."""
     face_map = mapped(shape,TopAbs_FACE)
     mapping = unique_mapping({f['aagnet_face_index']:f['signature'] for f in raw['faces']},
@@ -125,7 +125,27 @@ def constrain(geometry,shape,raw):
         features.append(item); consumed.update(ids)
         return item
 
-    for group in components(inner,neighbors,lambda a,b:same_cylinder(records[a],records[b])):
+    cylinder_groups=components(inner,neighbors,lambda a,b:same_cylinder(records[a],records[b]))
+    discovery=None
+    if compound_holes and valid_solid:
+        from aagnet.compound import discover
+        found,discovery=discover(geometry,shape,cylinder_groups)
+        for candidate in found:
+            kind=candidate['type']; broad='blind_hole' if kind=='drill_point_blind_hole' else kind
+            item=add(candidate['face_ids'],kind,'geometry_checks_passed',[],candidate['geometry'])
+            item.update(structure_type=kind,broad_class=broad,
+                        context_face_ids=candidate['context_face_ids'],component_roles=candidate['component_roles'],
+                        design_tolerances=None,tolerance_status='not_assessed_by_this_experiment')
+            for i in candidate['face_ids']:
+                predicted[i]['predicted_class']=broad
+                predicted[i]['structure_type']=kind
+                predicted[i]['decision_source']='geometry_verified_compound_hole'
+                predicted[i]['decision_score']=None
+    for group in cylinder_groups:
+        if set(group)&consumed:
+            if not set(group).issubset(consumed):
+                raise ValueError('Compound discovery only partly consumed a cylindrical wall group')
+            continue
         if not set(group)&claimed:
             continue
         measured = cylindrical_feature(group,geometry,shape,True)
@@ -190,10 +210,13 @@ def constrain(geometry,shape,raw):
             f['material_side_evidence'] = sides[i]
     return {'schema':'cdcy.aagnet-constrained.v1','source_filename':raw['source_filename'],
             'source_sha256':raw['source_sha256'],'engine':copy.deepcopy(raw['engine']),
-            'constraints':{'version':1,'review_labels_used':False,
+            'constraints':{'version':2 if compound_holes else 1,'review_labels_used':False,
+                'compound_holes_enabled':compound_holes,'compound_discovery':discovery,
                 'rules':['coaxial_equal_radius_connected_cylinder_walls','trimmed_face_radial_material_probes',
-                         'orientation_agreement','circular_boundary_and_end_conditions','compound_step_abstention'],
-                'semantic_limit':'Grouping and rejection only; no retraining or automatic human confirmation.'},
+                         'orientation_agreement','circular_boundary_and_end_conditions']+
+                        (['compound_shoulder_and_conical_bottom_discovery','nominal_compound_void_volume_check',
+                          'overlapping_hypotheses_abstention'] if compound_holes else ['compound_step_abstention']),
+                'semantic_limit':'Geometric structure checks only; no inferred machining history, design tolerances or automatic human confirmation.'},
             'faces':[predicted[i] for i in sorted(predicted)],'features':features,
             'graph_edges':copy.deepcopy(raw['graph_edges']),'actions':actions,
             'status':'experimental_geometry_constrained_prediction','preview_mesh':copy.deepcopy(raw.get('preview_mesh',[]))}
