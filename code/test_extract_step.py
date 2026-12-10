@@ -405,6 +405,38 @@ class ExtractionTests(unittest.TestCase):
         apply_reviews(data,shape,path)
         self.assertEqual(data['manufacturing']['features'][0]['type'],'external_fillet')
 
+    def interrupted_hole_fixture(self, blind=False):
+        box=BRepPrimAPI_MakeBox(30,10,10).Shape()
+        cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,-1,5.4),gp_Dir(0,1,0)),1.65,8 if blind else 12).Shape()
+        cut_y=5.5 if blind else 8.5
+        step=BRepPrimAPI_MakeBox(gp_Pnt(0,cut_y,6),30,11-cut_y,5).Shape()
+        shape=BRepAlgoAPI_Cut(BRepAlgoAPI_Cut(box,cylinder).Shape(),step).Shape()
+        self.write(shape)
+        data=extract(self.path); _,loaded=read_pmi(self.path,with_shape=True)
+        ids=[f['id'] for f in data['faces'] if f['surface_type']=='Cylinder']
+        plane=next(f['id'] for f in data['faces'] if f['surface_type']=='Plane' and
+                   abs(f['geometry']['point_mm'][1]-cut_y)<1e-5 and abs(f['geometry']['surface_normal'][1])>0.99)
+        return data,loaded,ids,plane
+
+    def test_milled_step_interrupted_through_hole(self):
+        from step_features import reviewed_interrupted_hole
+        data,shape,ids,plane=self.interrupted_hole_fixture()
+        g=reviewed_interrupted_hole(data,shape,ids,[plane])
+        self.assertAlmostEqual(g['diameter_mm'],3.3)
+        self.assertAlmostEqual(g['nominal_axial_extent_mm'],10)
+        self.assertIsNone(g['depth_mm'])
+        self.assertLess(g['remaining_wall_area_mm2'],g['full_cylinder_envelope_area_mm2'])
+        mouth=next(f['id'] for f in data['faces'] if f['surface_type']=='Plane' and
+                   abs(f['geometry']['point_mm'][1])<1e-5 and abs(f['geometry']['surface_normal'][1])>0.99)
+        with self.assertRaisesRegex(ValueError,'interior axial span'):
+            reviewed_interrupted_hole(data,shape,ids,[mouth])
+
+    def test_milled_step_does_not_make_a_blind_hole_through(self):
+        from step_features import reviewed_interrupted_hole
+        data,shape,ids,plane=self.interrupted_hole_fixture(blind=True)
+        with self.assertRaisesRegex(ValueError,'exit the solid'):
+            reviewed_interrupted_hole(data,shape,ids,[plane])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -78,6 +78,8 @@ def measurements(feature, faces):
              'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深',
              'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
+    if g.get('wall_condition')=='locally_interrupted_by_milled_surface':
+        parts.append(f'孔壁被铣削台阶局部截断；轴向包络 {g["nominal_axial_extent_mm"]:.3f} mm（不等于完整壁深）')
     if g.get('chamfer_angle_deg') is not None:
         parts.append(f'倒角半角 {g["chamfer_angle_deg"]:.3f}°（圆锥顶角 {g["cone_included_angle_deg"]:.3f}°）')
     if not parts:

@@ -176,6 +176,62 @@ def _open_end(data, shape, wall_ids, center, radius, direction):
             raise ValueError('Reviewed compound hole mouth is not open')
 
 
+def reviewed_interrupted_hole(data, shape, ids, context_ids):
+    """Validate a user-confirmed through connection without requiring a full wall."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    records={f['id']:f for f in data['faces']}
+    if mapped(shape,TopAbs_SOLID).Extent()!=1 or not ids or not context_ids:
+        raise ValueError('Interrupted hole requires one solid and explicit intersection context')
+    if len(components(ids,{i:set(records[i]['adjacent_face_ids']) for i in ids}))!=1:
+        raise ValueError('Interrupted hole wall faces are disconnected')
+    first=records[ids[0]]['geometry']
+    if 'radius_mm' not in first:
+        raise ValueError('Interrupted hole requires cylinder walls')
+    p,d=canonical_axis(first['axis_point_mm'],first['axis_direction'])
+    radius=first['radius_mm']; ts=[]
+    for fid in ids:
+        f=records[fid]; g=f['geometry']
+        if f['surface_type']!='Cylinder' or f['orientation']!='TopAbs_REVERSED':
+            raise ValueError('Interrupted hole requires inner cylinder walls')
+        q,e=canonical_axis(g['axis_point_mm'],g['axis_direction'])
+        if norm(sub(p,q))>1e-5 or norm(sub(d,e))>1e-8 or not close(radius,g['radius_mm']):
+            raise ValueError('Interrupted hole walls are not coaxial with equal radii')
+        ts.extend(dot(point,d) for point in g['axial_endpoints_mm'])
+    lo,hi=min(ts),max(ts)
+    full=2*math.pi*radius*(hi-lo)
+    measured=sum(records[i]['area_mm2'] for i in ids)
+    if not 0 < measured < full-1e-5:
+        raise ValueError('Wall geometry does not show the reported interruption')
+    adjacent={j for i in ids for j in records[i]['adjacent_face_ids']}
+    if any(i not in adjacent or records[i]['surface_type']!='Plane' for i in context_ids):
+        raise ValueError('Reported milled plane is not adjacent to the hole wall')
+    for i in context_ids:
+        g=records[i]['geometry']; t=dot(g['point_mm'],d)
+        if abs(dot(g['surface_normal'],d))<1-1e-8 or not lo+1e-5<t<hi-1e-5:
+            raise ValueError('Reported milled step plane does not intersect the interior axial span')
+    point=lambda t:[p[j]+t*d[j] for j in range(3)]
+    a,b=point(lo-1e-4),point(hi+1e-4)
+    for q in (a,b):
+        if BRepClass3d_SolidClassifier(shape,gp_Pnt(*q),1e-7).State()!=TopAbs_OUT:
+            raise ValueError('Hole axis does not exit the solid at both ends')
+    axis=BRepBuilderAPI_MakeEdge(gp_Pnt(*a),gp_Pnt(*b)).Edge()
+    common=BRepAlgoAPI_Common(shape,axis)
+    if not common.IsDone():
+        raise ValueError('Could not verify the through-hole axis')
+    properties=GProp_GProps(); BRepGProp.LinearProperties_s(common.Shape(),properties)
+    if properties.Mass()>1e-6:
+        raise ValueError('Material blocks the reported through-hole axis')
+    return {'radius_mm':radius,'diameter_mm':2*radius,'axis_point_mm':p,'axis_direction':d,
+            'axial_endpoints_mm':[point(lo),point(hi)],'nominal_axial_extent_mm':hi-lo,
+            'depth_mm':None,'wall_condition':'locally_interrupted_by_milled_surface',
+            'intersection_context_face_ids':context_ids,'remaining_wall_area_mm2':measured,
+            'full_cylinder_envelope_area_mm2':full,
+            'through_verification':'both axial endpoints outside; no solid material along axis segment',
+            'process_history_source':'user_report; geometry verifies intersection, not machining chronology',
+            'depth_note':'Axial envelope is not a uniform full-wall depth or a recommended drilling travel.'}
+
+
 def reviewed_hole(data, shape, ids, kind):
     """Validate the full geometry behind a user's counterbore or drill-bottom label."""
     faces = mapped(shape, TopAbs_FACE)
@@ -295,7 +351,7 @@ def apply_reviews(data, shape, review_path):
     for record in raw['confirmations']:
         if record.get('decision') != 'confirmed' or record.get('confirmed_by') != 'user':
             raise ValueError('Unsupported or unattributed review decision')
-        if record.get('type') in ('counterbore', 'drill_point_blind_hole'):
+        if record.get('type') in ('counterbore', 'drill_point_blind_hole','interrupted_through_hole'):
             asi_ids = record['analysis_situs_face_ids']
             if not asi_ids or len(set(asi_ids)) != len(asi_ids):
                 raise ValueError('Compound review has missing or duplicate face IDs')
@@ -311,8 +367,22 @@ def apply_reviews(data, shape, review_path):
             if (not donors or any(set(f['face_ids'])-set(ids) or f['status']=='human_confirmed' for f in donors)
                     or {i for f in donors for i in f['face_ids']} != set(ids)):
                 raise ValueError('Compound review must cover complete existing candidate/segment records')
-            geometry, roles = reviewed_hole(data,shape,sorted(ids),record['type'])
-            anchor_ids = roles.get('shoulder',roles.get('drill_point_bottom'))
+            if record['type']=='interrupted_through_hole':
+                contexts=[]
+                for asi in record['analysis_situs_context_face_ids']:
+                    context=mapping.get(asi)
+                    if context is None or face_fingerprint(TopoDS.Face_s(faces.FindKey(context)))!=record['context_face_fingerprints'][str(asi)]:
+                        raise ValueError('Reviewed intersection context changed')
+                    contexts.append(context)
+                geometry=reviewed_interrupted_hole(data,shape,sorted(ids),contexts)
+                radius=record['radius_mm']
+                if isinstance(radius,bool) or not isinstance(radius,(float,int)) or not math.isfinite(radius) or not close(radius,geometry['radius_mm']):
+                    raise ValueError('Confirmed radius disagrees with measured geometry')
+                roles={'cylindrical_wall':sorted(ids)}
+                anchor_ids=ids
+            else:
+                geometry, roles = reviewed_hole(data,shape,sorted(ids),record['type'])
+                anchor_ids = roles.get('shoulder',roles.get('drill_point_bottom'))
             anchors = [f for f in donors if set(f['face_ids']) == set(anchor_ids)]
             if len(anchors) != 1:
                 raise ValueError('Compound review has no unique shoulder/bottom candidate')
@@ -382,6 +452,8 @@ def apply_reviews(data, shape, review_path):
                    'human_confirmation':record,
                    'confirmation_scope':'User confirms structure type; grouping and dimensions are computed and checked.',
                    'pmi_refs':[], 'design_tolerances':None}
+        if record['type']=='interrupted_through_hole':
+            feature['type']='through_hole'
         for key in ('pmi_refs','design_tolerances'):
             values = [v for f in donors for v in (f.get(key) or [])]
             unique = {json.dumps(v,sort_keys=True):v for v in values}
