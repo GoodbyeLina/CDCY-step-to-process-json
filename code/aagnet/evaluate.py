@@ -1,0 +1,284 @@
+"""Run the original ten models in isolation and compare only known reference features."""
+import argparse
+from collections import Counter
+import hashlib
+import html
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'code'))
+from extract_step import read_pmi,mapped
+from step_features import signature
+from OCP.TopAbs import TopAbs_FACE
+from OCP.TopoDS import TopoDS
+
+
+def preview_mesh(shape,faces):
+    """Small display mesh only; all numeric evaluation uses the analytic shape."""
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+    BRepMesh_IncrementalMesh(shape,0.25,False,0.35,True).Perform()
+    result = []
+    for i in range(1,faces.Extent()+1):
+        location = TopLoc_Location()
+        triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(faces.FindKey(i)),location)
+        if triangulation is None:
+            continue
+        transform = location.Transformation()
+        points = []
+        for j in range(1,triangulation.NbNodes()+1):
+            p = triangulation.Node(j).Transformed(transform)
+            points.append([round(p.X(),5),round(p.Y(),5),round(p.Z(),5)])
+        triangles = [[v-1 for v in triangulation.Triangle(j).Get()] for j in range(1,triangulation.NbTriangles()+1)]
+        result.append({'geometry_face_id':i,'vertices':points,'triangles':triangles})
+    return result
+
+# Broad category correspondences, not equivalence of machining processes.
+# In particular, circular_through_slot in MFInstSeg is an open semicircular
+# profile, not our closed obround through slot: it must not be mapped by name.
+CLASS_MAP = {'through_hole':'through_hole','flat_bottom_blind_hole':'blind_hole',
+             'drill_point_blind_hole':'blind_hole','internal_fillet':'round',
+             'external_fillet':'round','conical_chamfer':'chamfer'}
+TYPE_ZH = {'through_hole':'圆通孔','internal_fillet':'内圆角','external_fillet':'外圆角',
+           'conical_chamfer':'圆锥倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
+           'external_cylindrical_flange':'凸缘外圆','drill_point_blind_hole':'钻尖锥底盲孔',
+           'through_obround_slot':'长圆通槽','cylindrical_shaft_segment':'圆柱轴段'}
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+
+def write(path,data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False)+'\n',encoding='utf-8')
+
+
+def unique_mapping(predicted,reference):
+    """Reciprocal unique geometry match; never infer identity from face order."""
+    candidates = {}
+    for i,s in predicted.items():
+        options = []
+        for j,(kind,values) in reference.items():
+            if kind!=s['kind'] or values is None or len(values)!=len(s['values']):
+                continue
+            if all(math.isclose(a,b,rel_tol=1e-7,abs_tol=1e-5) for a,b in zip(values,s['values'])):
+                options.append(j)
+        candidates[i] = options
+    counts = Counter(j for row in candidates.values() for j in row)
+    result = {i:row[0] for i,row in candidates.items() if len(row)==1 and counts[row[0]]==1}
+    if len(result)!=len(predicted) or len(set(result.values()))!=len(reference):
+        raise ValueError(f'Ambiguous/incomplete face mapping: {len(result)}/{len(predicted)}, reference {len(reference)}')
+    return result
+
+
+def compare(data,prediction,source):
+    if sha(source)!=data['source']['sha256'] or prediction['source_sha256']!=data['source']['sha256']:
+        raise ValueError('Source hash does not match the reference or prediction')
+    applied = data['manufacturing']['review_application']
+    if sha(ROOT/'data/reviews'/applied['review_file'])!=applied['sha256']:
+        raise ValueError('Reference review changed since production extraction')
+    with tempfile.TemporaryDirectory(prefix='cdcy-aagnet-map-') as temp:
+        local = Path(temp)/'input.step'; shutil.copyfile(source,local)
+        _,shape = read_pmi(local,with_shape=True); faces = mapped(shape,TopAbs_FACE)
+        ref = {i:signature(TopoDS.Face_s(faces.FindKey(i))) for i in range(1,faces.Extent()+1)}
+        mapping = unique_mapping({f['aagnet_face_index']:f['signature'] for f in prediction['faces']},ref)
+        prediction['preview_mesh'] = preview_mesh(shape,faces)
+    # The reference was imported by this same maintained XDE extractor.
+    if len(ref)!=len(data['faces']):
+        raise ValueError('Reference topology face count changed')
+    graph_pairs = {tuple(sorted((mapping[a],mapping[b]))) for a,b in zip(*prediction['graph_edges']) if a!=b}
+    reference_pairs = {tuple(sorted((f['id'],j))) for f in data['faces'] for j in f['adjacent_face_ids'] if f['id']!=j}
+    if graph_pairs!=reference_pairs:
+        raise ValueError('Cross-engine mapped adjacency disagrees')
+    inverse_situs = {v:int(k) for k,v in data['manufacturing']['face_mapping']['analysis_situs_to_geometry'].items()}
+    for f in prediction['faces']:
+        f['geometry_face_id'] = mapping[f['aagnet_face_index']]
+        f['analysis_situs_face_id'] = inverse_situs.get(f['geometry_face_id'])
+    for f in prediction['features']:
+        f['geometry_face_ids'] = sorted(mapping[i] for i in f['aagnet_face_indices'])
+        f['analysis_situs_face_ids'] = sorted(inverse_situs[i] for i in f['geometry_face_ids'] if i in inverse_situs)
+    lookup = {f['geometry_face_id']:f for f in prediction['faces']}
+    rows = []
+    for f in data['manufacturing']['features']:
+        if f['status'] not in ('human_confirmed','validated_simple_geometry'):
+            continue
+        expected = CLASS_MAP.get(f['type'])
+        ids = set(f['face_ids'])
+        if f['type']=='flat_bottom_blind_hole':
+            ids.update(f['support_face_ids'])
+        overlapping = [p for p in prediction['features'] if ids & set(p['geometry_face_ids'])]
+        exact = [p for p in overlapping if set(p['geometry_face_ids'])==ids]
+        iou = lambda p:len(ids & set(p['geometry_face_ids']))/len(ids | set(p['geometry_face_ids']))
+        rows.append({'reference_id':f['id'],'reference_type':f['type'],'reference_status':f['status'],
+                     'geometry_face_ids':sorted(ids),'analysis_situs_face_ids':sorted(inverse_situs[i] for i in ids if i in inverse_situs),
+                     'expected_broad_class':expected,
+                     'evaluation_scope':'broad_class_and_instance' if expected else 'no_direct_dataset_class; descriptive_only',
+                     'face_predictions':[{ 'geometry_face_id':i,'analysis_situs_face_id':inverse_situs.get(i),
+                         'class':lookup[i]['predicted_class'],'score':lookup[i]['top3'][0]['score']} for i in sorted(ids)],
+                     'face_correct':sum(lookup[i]['predicted_class']==expected for i in ids) if expected else None,
+                     'face_total':len(ids) if expected else None,
+                     'exact_group_match':bool(exact) if expected else None,
+                     'exact_group_and_class_match':any(p['class']==expected for p in exact) if expected else None,
+                     'best_instance_iou':max(map(iou,overlapping),default=0) if expected else None,
+                     'overlapping_predictions':[{'id':p['id'],'class':p['class'],
+                         'analysis_situs_face_ids':p['analysis_situs_face_ids'],'iou':iou(p)} for p in overlapping]})
+    prediction['face_mapping'] = {'method':'reciprocal unique analytic geometry signatures plus exact adjacency',
+                                  'mapped_faces':len(mapping),'aagnet_index_to_geometry':mapping}
+    prediction['reference_sha256'] = sha(ROOT/'data/output/batch/models'/(source.name+'.json'))
+    prediction['comparison'] = rows
+    return rows
+
+
+def metrics(rows):
+    supported = [r for r in rows if r['expected_broad_class']]
+    total = sum(r['face_total'] for r in supported)
+    correct = sum(r['face_correct'] for r in supported)
+    return {'known_features':len(rows),'class_mappable_features':len(supported),
+            'no_direct_class_features':len(rows)-len(supported),
+            'known_face_evaluations':total,'matching_face_evaluations':correct,
+            'face_agreement':correct/total if total else None,
+            'exact_group_matches':sum(r['exact_group_match'] for r in supported),
+            'exact_group_and_class_matches':sum(r['exact_group_and_class_match'] for r in supported),
+            'interpretation':'Agreement/recall on known partial references only; not whole-part accuracy or precision.'}
+
+
+def report(summary,path):
+    esc = lambda v:html.escape(str(v))
+    manual = summary['human_reference_metrics']; auto = summary['automatic_reference_metrics']
+    content = ['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>AAGNet 十模型试验</title>',
+        '<style>body{font:16px/1.65 "Microsoft YaHei",sans-serif;max-width:1300px;margin:32px auto;padding:0 24px;color:#202932;background:#fafafa}table{border-collapse:collapse;width:100%;font-size:14px;margin:12px 0 30px}th,td{border:1px solid #d6dce2;padding:9px;text-align:left;vertical-align:top}th{background:#e8eff6}.ok{color:#137333}.bad{color:#b3261e}.note{background:#fff3d8;padding:16px}summary{cursor:pointer;font-weight:bold}a{color:#145da0}</style>',
+        '<h1>AAGNet · MFInstSeg 预训练模型：首轮十零件试验</h1>',
+        '<p class="note">独立试验，不覆盖生产 JSON。人工参考只覆盖已确认特征，并非整件完整标注。孔径、深度、公差不由本网络预测；分数是未经校准的模型输出。特征类别只作大类映射；无直接类别的结构不计入正确率。没有完整真值，不能计算全零件准确率或新增预测的精确率。</p>',
+        f'<p>成功 {summary["successful_models"]}/{len(summary["models"])} 件；原模型、人工确认和生产 JSON 完整性：{esc(summary["production_integrity"])}</p>',
+        '<h2>已知参考上的比较</h2><table><tr><th>参考来源</th><th>可比较特征</th><th>面类别一致</th><th>组成面完全相同</th><th>组成面及类别均一致</th><th>无直接类别</th></tr>']
+    for name,m in [('人工确认',manual),('现有程序自动验证（不等于独立人工真值）',auto)]:
+        content.append(f'<tr><td>{name}</td><td>{m["class_mappable_features"]}</td><td>{m["matching_face_evaluations"]}/{m["known_face_evaluations"]}</td><td>{m["exact_group_matches"]}</td><td>{m["exact_group_and_class_matches"]}</td><td>{m["no_direct_class_features"]}</td></tr>')
+    content.append('</table><h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换 AI 面类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
+    viewer_data = []
+    for model_index,model in enumerate(summary['models']):
+        content.append(f'<details open><summary>{esc(model["source_filename"])}</summary>')
+        if model['state']!='success':
+            content.append(f'<p class="bad">{esc(model["error"])}</p></details>'); continue
+        content.append(f'<p>面映射 {model["mapped_faces"]} 个；预测实例 {model["predicted_instances"]} 个；<a href="models/{esc(model["output_filename"])}">查看试验 JSON</a></p>')
+        prediction = read(path.parent/'models'/model['output_filename'])
+        viewer_data.append({'index':model_index,'mesh':prediction['preview_mesh'],
+            'face_classes':{f['geometry_face_id']:f['predicted_class'] for f in prediction['faces']},
+            'face_situs':{f['geometry_face_id']:f['analysis_situs_face_id'] for f in prediction['faces']},
+            'groups':[{'label':f'参考 {r["reference_id"]} {TYPE_ZH.get(r["reference_type"],r["reference_type"])}',
+                       'faces':r['geometry_face_ids']} for r in model['comparison']]+
+                     [{'label':f'AI {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in prediction['features']]})
+        content.append(f'<select class="groups" data-index="{model_index}"><option value="">AI 面类别着色</option></select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号和预测类别。</p>')
+        content.append('<table><tr><th>参考特征</th><th>来源</th><th>Situs 面号</th><th>参考大类</th><th>逐面预测：面号 / 类别 / 分数</th><th>实例分组与类别</th></tr>')
+        for r in model['comparison']:
+            expected = r['expected_broad_class']
+            verdict = '无直接类别，未计分' if not expected else ('完全一致' if r['exact_group_and_class_match'] else f'不一致；最佳组成面 IoU {r["best_instance_iou"]:.2f}')
+            preds = '<br>'.join(esc(f'{p["analysis_situs_face_id"]} / {p["class"]} / {p["score"]:.3f}') for p in r['face_predictions'])
+            content.append(f'<tr><td>{esc(r["reference_id"])} {esc(TYPE_ZH.get(r["reference_type"],r["reference_type"]))}</td><td>{"人工确认" if r["reference_status"]=="human_confirmed" else "程序验证"}</td><td>{esc(r["analysis_situs_face_ids"])}</td><td>{esc(expected or "—")}</td><td>{preds}</td><td>{esc(verdict)}</td></tr>')
+        content.append('</table></details>')
+    content.append('<script type="application/json" id="viewer-data">'+json.dumps(viewer_data,ensure_ascii=False).replace('<','\\u003c')+'</script>')
+    content.append(r'''<script>
+const palette=['#d28548','#4393c3','#8e63b7','#d45d72','#429d78','#b59135','#5872c1','#c05b9b','#6b9e45','#c27b43','#6e74a7','#ac8a59','#1a9f9a','#a66cbd','#bf6b68','#5a93ab','#d79a35','#a76c3a','#5980bd','#ba5590','#75a24c','#cf7152','#6f8f72','#8a65cb','#b4bec8'];
+const classes=['chamfer','through_hole','triangular_passage','rectangular_passage','6sides_passage','triangular_through_slot','rectangular_through_slot','circular_through_slot','rectangular_through_step','2sides_through_step','slanted_through_step','Oring','blind_hole','triangular_pocket','rectangular_pocket','6sides_pocket','circular_end_pocket','rectangular_blind_slot','v_circular_end_blind_slot','h_circular_end_blind_slot','triangular_blind_step','circular_blind_step','rectangular_blind_step','round','stock'];
+const records=JSON.parse(document.querySelector('#viewer-data').textContent);
+for(const d of records){
+ const c=document.querySelector('#view'+d.index),ctx=c.getContext('2d'),sel=document.querySelector('select[data-index="'+d.index+'"]');
+ d.groups.forEach((g,i)=>{let o=document.createElement('option');o.value=i;o.textContent=g.label;sel.appendChild(o)});
+ const used=[...new Set(Object.values(d.face_classes))];
+ for(const n of used){let p=document.createElement('div'),sw=document.createElement('span');sw.style.cssText='display:inline-block;width:14px;height:14px;margin-right:6px;background:'+palette[classes.indexOf(n)];p.appendChild(sw);p.appendChild(document.createTextNode(n));document.querySelector('#legend'+d.index).appendChild(p)}
+ let pts=d.mesh.flatMap(f=>f.vertices),lo=[0,1,2].map(i=>Math.min(...pts.map(p=>p[i]))),hi=[0,1,2].map(i=>Math.max(...pts.map(p=>p[i]))),center=lo.map((v,i)=>(v+hi[i])/2),extent=Math.max(...hi.map((v,i)=>v-lo[i]));
+ let yaw=-.65,pitch=.6,zoom=1,drag=null,moved=false,drawn=[];
+ const project=p=>{let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2],xx=x*Math.cos(yaw)-y*Math.sin(yaw),yy=x*Math.sin(yaw)+y*Math.cos(yaw),depth=yy*Math.cos(pitch)+z*Math.sin(pitch),height=z*Math.cos(pitch)-yy*Math.sin(pitch),s=290/extent*zoom;return [c.width/2+xx*s,c.height/2-height*s,depth]};
+ function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=sel.value===''?null:new Set(d.groups[Number(sel.value)].faces);
+ for(const f of d.mesh){let v=f.vertices.map(project),color=selected?(selected.has(f.geometry_face_id)?'#f7bf35':'#b6c0ca'):palette[classes.indexOf(d.face_classes[f.geometry_face_id])];for(const tri of f.triangles){let p=tri.map(i=>v[i]);triangles.push({p,color,id:f.geometry_face_id,depth:p.reduce((s,v)=>s+v[2],0)/3})}}
+ triangles.sort((a,b)=>a.depth-b.depth);drawn=triangles;
+ for(const t of triangles){let p=t.p;ctx.beginPath();ctx.moveTo(p[0][0],p[0][1]);ctx.lineTo(p[1][0],p[1][1]);ctx.lineTo(p[2][0],p[2][1]);ctx.closePath();ctx.fillStyle=t.color;ctx.fill();ctx.strokeStyle=t.color;ctx.lineWidth=.45;ctx.stroke()}}
+ sel.addEventListener('change',draw);
+ c.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY];moved=false;c.setPointerCapture(e.pointerId)});
+ c.addEventListener('pointermove',e=>{if(!drag)return;let dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>1)moved=true;yaw+=dx*.009;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.009));drag=[e.clientX,e.clientY];draw()});
+ c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · AI 预测 '+d.face_classes[hit.id]});
+ c.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.3,Math.min(4,zoom*Math.exp(-e.deltaY*.001)));draw()},{passive:false});
+ draw();
+}
+</script></html>''')
+    path.write_text('\n'.join(content),encoding='utf-8')
+
+
+def main():
+    for stream in (sys.stdout,sys.stderr):
+        stream.reconfigure(encoding='utf-8',errors='replace')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',type=Path,default=ROOT/'work/runs/aagnet-mfinstseg/current')
+    parser.add_argument('--python',type=Path,default=ROOT/'work/aagnet-env/envs/mfinstseg/Scripts/python.exe')
+    parser.add_argument('--reuse-predictions',action='store_true')
+    args = parser.parse_args(); output = args.output.resolve()
+    if not output.is_relative_to(ROOT/'work'):
+        parser.error('Experiment output must stay inside work/')
+    worksheet = ROOT/'data/output/batch/人工核对清单.md'
+    names = re.findall(r'^## \d+\. (.+\.(?:STEP|step))\s*$',worksheet.read_text(encoding='utf-8-sig'),re.M)
+    if len(names)!=10 or len(set(names))!=10:
+        raise ValueError('Expected the original ten-model selection')
+    production = list((ROOT/'data/output/batch').rglob('*.json'))+list((ROOT/'data/reviews').rglob('*.json'))
+    production += [ROOT/'data/raw/2026/7-1'/n for n in names]
+    before = {str(p):sha(p) for p in production}
+    summary = {'schema':'cdcy.aagnet-evaluation.v1','models':[],
+               'reference_scope':'Partial references only; face grouping and broad class; not dimensions, tolerances or whole-part precision.',
+               'class_mapping':CLASS_MAP}
+    output.mkdir(parents=True,exist_ok=True)
+    try:
+        for i,name in enumerate(names,1):
+            source = ROOT/'data/raw/2026/7-1'/name
+            destination = output/'models'/(name+'.aagnet.json')
+            item = {'source_filename':name,'output_filename':destination.name}
+            t = time.monotonic()
+            try:
+                if not args.reuse_predictions or not destination.is_file():
+                    result = subprocess.run([str(args.python),'code/aagnet/infer.py',str(source),'--output',str(destination)],
+                        cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',timeout=180,
+                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if result.returncode:
+                        raise RuntimeError(result.stdout[-5000:])
+                prediction = read(destination)
+                for key,relative in (('weights_sha256','weights/weight_on_MFInstseg.pth'),
+                                     ('attribute_schema_sha256','feature_lists/all.json'),
+                                     ('statistics_sha256','weights/attr_stat.json')):
+                    if prediction['engine'][key]!=sha(ROOT/'tools/aagnet'/relative):
+                        raise ValueError('Cached prediction checkpoint or preprocessing configuration changed')
+                rows = compare(read(ROOT/'data/output/batch/models'/(name+'.json')),prediction,source)
+                write(destination,prediction)
+                item.update(state='success',comparison=rows,mapped_faces=prediction['face_mapping']['mapped_faces'],
+                            predicted_instances=len(prediction['features']),engine=prediction['engine'],timings=prediction['timings'])
+                print(f'[{i}/10] OK {name}: {len(prediction["features"])} predicted instances',flush=True)
+            except Exception as error:
+                item.update(state='failed',error=str(error))
+                print(f'[{i}/10] FAIL {name}: {str(error)[-350:]}',flush=True)
+            item['elapsed_seconds'] = time.monotonic()-t
+            summary['models'].append(item)
+    finally:
+        summary['production_integrity'] = 'unchanged' if all(p.is_file() and sha(p)==before[str(p)] for p in production) else 'CHANGED'
+        rows = [r for m in summary['models'] for r in m.get('comparison',[])]
+        summary['human_reference_metrics'] = metrics([r for r in rows if r['reference_status']=='human_confirmed'])
+        summary['automatic_reference_metrics'] = metrics([r for r in rows if r['reference_status']=='validated_simple_geometry'])
+        summary['successful_models'] = sum(m['state']=='success' for m in summary['models'])
+        summary['protected_file_hashes'] = before
+        write(output/'summary.json',summary)
+        report(summary,output/'report.html')
+    print(json.dumps({k:summary[k] for k in ('successful_models','human_reference_metrics','automatic_reference_metrics','production_integrity')},ensure_ascii=False))
+    return 0 if summary['successful_models']==10 and summary['production_integrity']=='unchanged' else 1
+
+
+if __name__=='__main__':
+    sys.exit(main())

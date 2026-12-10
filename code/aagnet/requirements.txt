@@ -1,0 +1,11 @@
+# Isolated inference environment; reuse matching system CPU torch/torchvision.
+torch==2.6.0
+torchvision==0.21.0
+numpy==1.26.4
+scipy==1.15.2
+networkx==3.4.2
+tqdm==4.67.1
+dgl==1.1.2
+timm==0.6.13
+# pythonocc-core 7.5.1 / OCCT 7.5.1 use the existing conda package cache.
+# occwl 3.0.0 uses the existing work/aagnet-env/occwl-main/src source.

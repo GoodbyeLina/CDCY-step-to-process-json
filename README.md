@@ -41,6 +41,18 @@ Analysis Situs 候选面识别：
 
 上述命令无界面运行，重复运行更新当前结果。
 
+独立 AAGNet / MFInstSeg 预训练试验（分支 `experiment/aagnet-mfinstseg`）：
+
+```powershell
+./.venv/Scripts/python.exe ./code/aagnet/evaluate.py
+```
+
+按首轮核对清单运行十件，工作进程默认使用 `work/aagnet-env/envs/mfinstseg/Scripts/python.exe`，源码和官方权重在 `tools/aagnet/`。CPU 推理依赖固定在 `code/aagnet/requirements.txt`，有效 PythonOCC/OCCT 7.5.1 缓存与 occwl 源码由独立适配器复用，和现有 OCP 提取器在不同进程运行。此命令依赖本机已部署环境，不自动安装或修改依赖。
+
+结果只写入 `work/runs/aagnet-mfinstseg/current/`：逐件 `models/*.aagnet.json`、`summary.json` 和可旋转着色模型的 `report.html`。`--reuse-predictions` 可复用检查点、属性定义、归一化参数及输入哈希匹配的预测，重新生成对照；不重跑网络。面编号通过双向唯一几何签名和邻接检查对应，不能直接照搬面序号。保留官方特征级基准贪心分组，未采用 GUI 中按质心拆分通孔的额外处理。
+
+报告将人工确认与程序验证参考分别统计，只比较有明确大类映射的已知结构。MFInstSeg 的 circular_through_slot 是开口半圆轮廓，不等同于本项目的封闭长圆通槽，不能按英文名称直接映射。复合沉孔、开口沉孔、凸缘等没有直接类别时仅展示预测，不计入该项分数；没有完整真值，不计算全零件准确率或预测精确率。该试验不预测尺寸和公差，不自动采纳网络结果；运行前后核对原模型、人工确认和生产 JSON 哈希。
+
 批量识别整个文件夹（默认递归识别 `.step/.stp`，忽略大小写）：
 
 ```powershell
