@@ -13,7 +13,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'code'))
 from extract_step import extract,read_pmi
-from aagnet.evaluate import read,write,sha,compare,metrics,report,CLASS_MAP
+from aagnet.common import read,write,sha
+from aagnet.evaluate import compare,metrics,report,CLASS_MAP
 from aagnet.refine import constrain,HOLE_CLASSES
 from aagnet.compound import COMPOUND_TYPES
 from aagnet.edge_finishing import FINISH_TYPES

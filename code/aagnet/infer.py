@@ -1,6 +1,5 @@
 """Isolated official MFInstSeg checkpoint inference; never edits production JSON."""
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -12,6 +11,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'code'))
+from aagnet.common import sha,write
 CLASSES = ['chamfer','through_hole','triangular_passage','rectangular_passage','6sides_passage',
            'triangular_through_slot','rectangular_through_slot','circular_through_slot',
            'rectangular_through_step','2sides_through_step','slanted_through_step','Oring','blind_hole',
@@ -19,10 +20,6 @@ CLASSES = ['chamfer','through_hole','triangular_passage','rectangular_passage','
            'rectangular_blind_slot','v_circular_end_blind_slot','h_circular_end_blind_slot',
            'triangular_blind_step','circular_blind_step','rectangular_blind_step','round','stock']
 DLL_HANDLES = []
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def bootstrap(repo):
@@ -193,8 +190,7 @@ def main():
     if not args.output.resolve().is_relative_to(ROOT/'work'):
         parser.error('Experiment output must stay inside work/')
     result = infer(args.input.resolve(),args.repo.resolve(),args.device)
-    args.output.parent.mkdir(parents=True,exist_ok=True)
-    args.output.write_text(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False)+'\n',encoding='utf-8')
+    write(args.output,result)
     print(f'OK: {args.input.name}: {len(result["faces"])} faces, {len(result["features"])} predicted instances')
 
 

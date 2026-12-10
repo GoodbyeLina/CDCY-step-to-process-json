@@ -11,7 +11,7 @@ from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Pnt
 from extract_step import mapped,xyz
 from step_features import canonical_axis,close,components,cylindrical_feature,dot,norm,sub
-from aagnet.evaluate import unique_mapping
+from aagnet.common import unique_mapping
 from step_features import signature
 
 HOLE_CLASSES = {'through_hole','blind_hole'}

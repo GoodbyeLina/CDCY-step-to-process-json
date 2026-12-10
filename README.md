@@ -2,7 +2,40 @@
 
 读取 STEP 文件，提取几何与加工特征，输出供 AI 推导加工工艺的结构化 JSON。项目范围为数据提取与输出；工艺推导和刀路生成由下游系统负责。
 
-当前支持 OCCT 几何尺寸与语义 PMI 提取、Analysis Situs 候选面识别，以及基于几何验证的孔和长圆槽分组。程序不调用 AI。
+生产提取链路使用 OCCT / Analysis Situs 和确定性几何算法；AAGNet 神经网络识别在独立试验中运行。下游 AI 工艺推导尚未接入本仓库。
+
+## 当前进度与入口（2026-12-11）
+
+| 工作 | 当前状态 | 本地结果 |
+|---|---|---|
+| 几何、语义 PMI 与批量提取 | 已生成53件生产结果；当前还有40件存在待核对项 | `data/output/batch/` |
+| 首轮10件人工校核 | 独立确认记录与生产JSON已关联；缺失公差为空 | `data/reviews/`、`data/output/batch/models/` |
+| 原始AAGNet与几何约束比较 | 原始预测、孔约束、复合孔、圆角倒角四阶段分别保留 | `work/runs/aagnet-*/current/` |
+| 最新圆角倒角试验 | 119组通过规则；41组普通复核+2组外圆用途待确认，总复核109→43 | `work/runs/aagnet-edge-finishing/current/report.html` |
+| 本次进度与整理日志 | 路线记录随代码上传，具体清理/验证/上传记录保留本地 | `docs/技术路线记录.md`、`work/runs/workspace-maintenance/current/maintenance.log` |
+
+最新十件规则结果的原始代码快照为 `dc3a81f`；随后进行公共函数归并与目录整理，保留原结果及其实现哈希，通过内存重算检查相同特征和尺寸。已有人工参考中的5个圆角、2个圆锥倒角均一致；另64个新通过结构缺少完整独立人工标注，尚需抽检和新样本验收。试验规则尚未成为生产批处理默认行为，也不代表整件全部特征已识别。
+
+## 可复用代码索引
+
+| 模块 | 用途 | 使用范围 |
+|---|---|---|
+| `code/extract_step.py` | 几何尺寸、单位、拓扑、语义PMI提取 | 生产基础 |
+| `code/step_features.py` | 孔槽分组、几何校验、人工确认重放与PMI关联 | 生产基础，部分纯几何校验被试验复用 |
+| `code/analysis_situs_probe.ps1` | 无界面调用Situs，导出候选、AAG与BREP | 生产基础 |
+| `code/batch_step.py` | 批量、缓存、单件隔离、超时、失败重试 | 生产入口 |
+| `code/review_lookup.py` | issue中文索引、模型筛选与核对表 | 人工校核入口 |
+| `code/aagnet/common.py` | 标准库JSON读写、SHA-256、双向唯一面映射 | 推理、几何规则、评估共用，不依赖报告或神经网络环境 |
+| `code/aagnet/infer.py` | 官方MFInstSeg权重的隔离推理 | 神经网络试验 |
+| `code/aagnet/refine.py` | 内外朝向、同轴连通分组与规则调度 | 几何试验入口 `constrain(...)` |
+| `code/aagnet/compound.py` | 沉孔、开口沉孔、钻尖盲孔的几何组合 | 试验规则，人工答案不参与搜索 |
+| `code/aagnet/edge_finishing.py` | 圆角、平面/圆锥倒角识别与面片组合 | 试验规则，人工答案不参与搜索 |
+| `code/aagnet/evaluate.py` | 原始预测评估、三维HTML比较报告 | 试验评估 |
+| `code/aagnet/constrained_evaluate.py` | 冻结输入上的十件规则比较及完整性检查 | 最新试验运行入口 |
+
+测试保留在 `code/test_*.py`，依赖分别维护于 `code/requirements.txt` 与 `code/aagnet/requirements.txt`。公共函数集中维护，不复制实验目录备份代码。GitHub保存代码、配置、进度及路线记录；原始STEP、生产JSON、人工确认、试验结果、交付包和本机环境按现有忽略规则保留本地，不能仅靠克隆仓库恢复这些数据。
+
+## 运行说明
 
 使用现有 Python 环境提取几何与公差：
 

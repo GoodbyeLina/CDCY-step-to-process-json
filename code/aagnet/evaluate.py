@@ -1,10 +1,7 @@
 """Run the original ten models in isolation and compare only known reference features."""
 import argparse
-from collections import Counter
-import hashlib
 import html
 import json
-import math
 from pathlib import Path
 import re
 import shutil
@@ -19,6 +16,7 @@ from extract_step import read_pmi,mapped
 from step_features import signature
 from OCP.TopAbs import TopAbs_FACE
 from OCP.TopoDS import TopoDS
+from aagnet.common import sha,read,write,unique_mapping
 
 
 def preview_mesh(shape,faces):
@@ -75,37 +73,6 @@ FINISH_REASON_ZH={
     'Chamfer is an incomplete or irregular conical strip':'圆锥条带存在不规则裁剪，当前规则不能完整验证',
     'Conical bevel needs an axial cylinder and perpendicular planar rim':'缺少对应的同轴圆柱或垂直平面边界',
     'Face normal/material side check failed':'曲面法向与实体内外采样检查未通过'}
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def read(path):
-    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
-
-
-def write(path,data):
-    path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False)+'\n',encoding='utf-8')
-
-
-def unique_mapping(predicted,reference):
-    """Reciprocal unique geometry match; never infer identity from face order."""
-    candidates = {}
-    for i,s in predicted.items():
-        options = []
-        for j,(kind,values) in reference.items():
-            if kind!=s['kind'] or values is None or len(values)!=len(s['values']):
-                continue
-            if all(math.isclose(a,b,rel_tol=1e-7,abs_tol=1e-5) for a,b in zip(values,s['values'])):
-                options.append(j)
-        candidates[i] = options
-    counts = Counter(j for row in candidates.values() for j in row)
-    result = {i:row[0] for i,row in candidates.items() if len(row)==1 and counts[row[0]]==1}
-    if len(result)!=len(predicted) or len(set(result.values()))!=len(reference):
-        raise ValueError(f'Ambiguous/incomplete face mapping: {len(result)}/{len(predicted)}, reference {len(reference)}')
-    return result
 
 
 def compare(data,prediction,source):

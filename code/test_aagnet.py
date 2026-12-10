@@ -4,7 +4,8 @@ import copy
 from pathlib import Path
 import tempfile
 import numpy as np
-from aagnet.evaluate import unique_mapping,metrics,CLASS_MAP
+from aagnet.common import unique_mapping
+from aagnet.evaluate import metrics,CLASS_MAP
 from aagnet.infer import proposals_from_logits
 from aagnet.refine import constrain,cylindrical_side,same_cylinder
 from aagnet.constrained_evaluate import compound_comparison,compound_metrics,finishing_comparison,review_reduction
