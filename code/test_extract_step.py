@@ -405,6 +405,68 @@ class ExtractionTests(unittest.TestCase):
         apply_reviews(data,shape,path)
         self.assertEqual(data['manufacturing']['features'][0]['type'],'external_fillet')
 
+    def test_open_counterbore_review_merges_pilot_and_partial_wall(self):
+        import copy
+        import json
+        from OCP.TopoDS import TopoDS
+        from step_features import apply_reviews, face_fingerprint
+        block=BRepPrimAPI_MakeBox(30,30,20).Shape()
+        for radius,z,height in ((3,-1,22),(5,12,10)):
+            cutter=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(4,15,z),gp_Dir(0,0,1)),radius,height).Shape()
+            block=BRepAlgoAPI_Cut(block,cutter).Shape()
+        self.write(block)
+        data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+        cylinders={f['id'] for f in data['faces'] if f['surface_type']=='Cylinder'}
+        large={f['id'] for f in data['faces'] if f['surface_type']=='Cylinder' and f['geometry']['radius_mm']>4}
+        floor=next(f['id'] for f in data['faces'] if f['surface_type']=='Plane' and cylinders.issubset(f['adjacent_face_ids']))
+        features=group_features(data,shape,{'recognize-holes':cylinders-large,'recognize-blends':large})
+        data['manufacturing']={'features':features,'summary':{},'face_mapping':{
+            'analysis_situs_to_geometry':{i:i for i in cylinders|{floor}}}}
+        face_map=mapped(shape,TopAbs_FACE)
+        fingerprint=lambda i:face_fingerprint(TopoDS.Face_s(face_map.FindKey(i)))
+        record={'decision':'confirmed','confirmed_by':'user','type':'open_counterbore',
+                'analysis_situs_face_ids':sorted(cylinders),
+                'face_fingerprints':{str(i):fingerprint(i) for i in cylinders},
+                'analysis_situs_context_face_ids':[floor],'context_face_fingerprints':{str(floor):fingerprint(floor)}}
+        review={'schema':'cdcy.feature-review.v1','source_sha256':data['source']['sha256'],'confirmations':[record]}
+        path=Path(self.temp.name)/'review.json'
+        bad=copy.deepcopy(review); bad['confirmations'][0]['context_face_fingerprints'][str(floor)]='0'*64
+        path.write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError,'context changed'):
+            apply_reviews(copy.deepcopy(data),shape,path)
+        bad=copy.deepcopy(review); bad['confirmations'][0]['analysis_situs_face_ids']=sorted(large)
+        path.write_text(json.dumps(bad))
+        with self.assertRaises(ValueError):
+            apply_reviews(copy.deepcopy(data),shape,path)
+        path.write_text(json.dumps(review)); apply_reviews(data,shape,path)
+        self.assertEqual(len(data['manufacturing']['features']),1)
+        feature=data['manufacturing']['features'][0]; g=feature['geometry']
+        self.assertEqual(feature['type'],'open_counterbore')
+        self.assertEqual(feature['status'],'human_confirmed')
+        self.assertEqual(set(feature['face_ids']),cylinders)
+        self.assertNotIn(floor,feature['support_face_ids'])
+        self.assertEqual(g['wall_condition'],'side_open')
+        self.assertAlmostEqual(g['counterbore_depth_mm'],8)
+        self.assertAlmostEqual(g['pilot_segment_length_mm'],12)
+        self.assertAlmostEqual(g['counterbore_diameter_mm'],10)
+        self.assertAlmostEqual(g['pilot_diameter_mm'],6)
+        self.assertLess(g['remaining_wall_sweep_deg'],360)
+        self.assertIsNone(feature['design_tolerances'])
+        self.assertEqual(data['manufacturing']['summary']['needs_review'],0)
+
+    def test_open_counterbore_rejects_complete_large_wall(self):
+        from step_features import reviewed_open_counterbore
+        block=BRepPrimAPI_MakeBox(30,30,20).Shape()
+        for radius,z,height in ((3,-1,22),(5,12,10)):
+            block=BRepAlgoAPI_Cut(block,BRepPrimAPI_MakeCylinder(
+                gp_Ax2(gp_Pnt(15,15,z),gp_Dir(0,0,1)),radius,height).Shape()).Shape()
+        self.write(block)
+        data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+        ids={f['id'] for f in data['faces'] if f['surface_type']=='Cylinder'}
+        floor=next(f['id'] for f in data['faces'] if f['surface_type']=='Plane' and ids.issubset(f['adjacent_face_ids']))
+        with self.assertRaisesRegex(ValueError,'must be partial'):
+            reviewed_open_counterbore(data,shape,sorted(ids),[floor])
+
     def interrupted_hole_fixture(self, blind=False):
         box=BRepPrimAPI_MakeBox(30,10,10).Shape()
         cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,-1,5.4),gp_Dir(0,1,0)),1.65,8 if blind else 12).Shape()

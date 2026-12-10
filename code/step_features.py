@@ -232,6 +232,87 @@ def reviewed_interrupted_hole(data, shape, ids, context_ids):
             'depth_note':'Axial envelope is not a uniform full-wall depth or a recommended drilling travel.'}
 
 
+def reviewed_open_counterbore(data, shape, ids, context_ids):
+    """Check a partial large bore joined to a complete pilot at a shared floor."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir
+    records = {f['id']: f for f in data['faces']}
+    faces = mapped(shape, TopAbs_FACE)
+    if mapped(shape, TopAbs_SOLID).Extent() != 1 or len(context_ids) != 1 or len(ids) < 2:
+        raise ValueError('Open counterbore requires one solid, walls and one floor context')
+    groups = {}
+    first = records[ids[0]]['geometry']
+    p, d = canonical_axis(first['axis_point_mm'], first['axis_direction'])
+    for fid in ids:
+        f = records[fid]; g = f['geometry']
+        if f['surface_type'] != 'Cylinder' or f['orientation'] != 'TopAbs_REVERSED':
+            raise ValueError('Open counterbore requires inner cylinder walls')
+        q, e = canonical_axis(g['axis_point_mm'], g['axis_direction'])
+        if norm(sub(p,q)) > 1e-5 or norm(sub(d,e)) > 1e-8:
+            raise ValueError('Open counterbore walls are not coaxial')
+        key = round(g['radius_mm'], 7)
+        group = groups.setdefault(key, {'radius':g['radius_mm'], 'ids':[], 'ts':[]})
+        group['ids'].append(fid)
+        group['ts'].extend(dot(v,d) for v in g['axial_endpoints_mm'])
+    if len(groups) != 2:
+        raise ValueError('Open counterbore requires two diameters')
+    small, large = sorted(groups.values(), key=lambda g:g['radius'])
+    for g in (small, large):
+        g['lo'], g['hi'] = min(g['ts']), max(g['ts'])
+        g['length'] = g['hi']-g['lo']
+        g['area'] = sum(records[i]['area_mm2'] for i in g['ids'])
+        if g['length'] <= 1e-5:
+            raise ValueError('Open counterbore has no axial length')
+    if not close(small['area'],2*math.pi*small['radius']*small['length']):
+        raise ValueError('Open counterbore pilot wall is incomplete')
+    if not 1e-5 < large['area'] < 2*math.pi*large['radius']*large['length']-1e-5:
+        raise ValueError('Open counterbore large wall must be partial')
+    floor_id = context_ids[0]; floor = records[floor_id]
+    if floor['surface_type'] != 'Plane' or abs(dot(floor['geometry']['surface_normal'],d)) < 1-1e-8:
+        raise ValueError('Open counterbore floor is not perpendicular to axis')
+    t = dot(floor['geometry']['point_mm'],d)
+    if not close(max(small['lo'],large['lo']),min(small['hi'],large['hi'])) or not close(max(small['lo'],large['lo']),t):
+        raise ValueError('Open counterbore walls do not meet at the floor')
+    if not set(ids).issubset(floor['adjacent_face_ids']):
+        raise ValueError('Open counterbore floor does not join all walls')
+    point = lambda s: [p[j]+s*d[j] for j in range(3)]
+    mouths = [max((g['lo'],g['hi']),key=lambda s:abs(s-t)) for g in (small,large)]
+    _open_end(data,shape,small['ids'],point(mouths[0]),small['radius'],d)
+    _open_end(data,shape,small['ids'],point(t),small['radius'],d)
+    # Both ends of the partial wall must have matching circular arcs. Their
+    # sweep and area rule out intersected or tapered patches of a different shape.
+    edges = {e['id']:e for e in data['edges']}
+    sweeps = []
+    for s in (t,mouths[1]):
+        rings = [edges[eid] for eid in {e for i in large['ids'] for e in records[i]['edge_ids']}
+                 if edges[eid].get('curve_type') == 'Circle'
+                 and close(edges[eid]['radius_mm'],large['radius'])
+                 and norm(sub(edges[eid]['center_mm'],point(s))) < 1e-5]
+        sweeps.append(sum(e['length_mm'] for e in rings)/large['radius'])
+    if not close(*sweeps) or not close(large['area'],sweeps[0]*large['radius']*large['length']):
+        raise ValueError('Open counterbore wall is not a constant axial arc')
+    # The nominal large cylinder must be entirely void, including the side
+    # opening; a retained boss or material obstruction cannot pass this check.
+    cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*point(large['lo'])),gp_Dir(*d)),
+                                      large['radius'],large['length']).Shape()
+    common = BRepAlgoAPI_Common(shape,cutter)
+    if not common.IsDone():
+        raise ValueError('Could not verify open counterbore clearance')
+    props = GProp_GProps(); BRepGProp.VolumeProperties_s(common.Shape(),props)
+    if abs(props.Mass()) > 1e-5:
+        raise ValueError('Material blocks the nominal open counterbore')
+    return ({'axis_point_mm':p,'axis_direction':d,
+             'pilot_diameter_mm':2*small['radius'],'counterbore_diameter_mm':2*large['radius'],
+             'counterbore_depth_mm':large['length'],'pilot_segment_length_mm':small['length'],
+             'total_depth_mm':small['length']+large['length'],'shoulder_center_mm':point(t),
+             'pilot_exit_center_mm':point(mouths[0]),'counterbore_entry_center_mm':point(mouths[1]),
+             'wall_condition':'side_open','remaining_wall_sweep_deg':math.degrees(sweeps[0]),
+             'shoulder_context_face_ids':context_ids,'dimensions_source':'computed_from_geometry',
+             'depth_note':'Axial extent from floor to mouth; large wall is not a full circle.'},
+            {'pilot_wall':small['ids'],'counterbore_wall':large['ids']})
+
+
 def reviewed_hole(data, shape, ids, kind):
     """Validate the full geometry behind a user's counterbore or drill-bottom label."""
     faces = mapped(shape, TopAbs_FACE)
@@ -351,7 +432,7 @@ def apply_reviews(data, shape, review_path):
     for record in raw['confirmations']:
         if record.get('decision') != 'confirmed' or record.get('confirmed_by') != 'user':
             raise ValueError('Unsupported or unattributed review decision')
-        if record.get('type') in ('counterbore', 'drill_point_blind_hole','interrupted_through_hole'):
+        if record.get('type') in ('counterbore', 'drill_point_blind_hole','interrupted_through_hole','open_counterbore'):
             asi_ids = record['analysis_situs_face_ids']
             if not asi_ids or len(set(asi_ids)) != len(asi_ids):
                 raise ValueError('Compound review has missing or duplicate face IDs')
@@ -367,19 +448,23 @@ def apply_reviews(data, shape, review_path):
             if (not donors or any(set(f['face_ids'])-set(ids) or f['status']=='human_confirmed' for f in donors)
                     or {i for f in donors for i in f['face_ids']} != set(ids)):
                 raise ValueError('Compound review must cover complete existing candidate/segment records')
-            if record['type']=='interrupted_through_hole':
+            if record['type'] in ('interrupted_through_hole','open_counterbore'):
                 contexts=[]
                 for asi in record['analysis_situs_context_face_ids']:
                     context=mapping.get(asi)
                     if context is None or face_fingerprint(TopoDS.Face_s(faces.FindKey(context)))!=record['context_face_fingerprints'][str(asi)]:
                         raise ValueError('Reviewed intersection context changed')
                     contexts.append(context)
-                geometry=reviewed_interrupted_hole(data,shape,sorted(ids),contexts)
-                radius=record['radius_mm']
-                if isinstance(radius,bool) or not isinstance(radius,(float,int)) or not math.isfinite(radius) or not close(radius,geometry['radius_mm']):
-                    raise ValueError('Confirmed radius disagrees with measured geometry')
-                roles={'cylindrical_wall':sorted(ids)}
-                anchor_ids=ids
+                if record['type']=='open_counterbore':
+                    geometry,roles=reviewed_open_counterbore(data,shape,sorted(ids),contexts)
+                    anchor_ids=roles['counterbore_wall']
+                else:
+                    geometry=reviewed_interrupted_hole(data,shape,sorted(ids),contexts)
+                    radius=record['radius_mm']
+                    if isinstance(radius,bool) or not isinstance(radius,(float,int)) or not math.isfinite(radius) or not close(radius,geometry['radius_mm']):
+                        raise ValueError('Confirmed radius disagrees with measured geometry')
+                    roles={'cylindrical_wall':sorted(ids)}
+                    anchor_ids=ids
             else:
                 geometry, roles = reviewed_hole(data,shape,sorted(ids),record['type'])
                 anchor_ids = roles.get('shoulder',roles.get('drill_point_bottom'))

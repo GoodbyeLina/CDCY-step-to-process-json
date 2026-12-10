@@ -24,7 +24,7 @@ TYPES = {
     'shaft_candidate': '轴候选', 'through_obround_slot': '长圆通槽',
     'flat_bottom_obround_pocket': '平底长圆型腔', 'cavity_candidate_group': '槽腔候选面组',
     'blend_candidate_group': '圆角候选面组', 'internal_fillet': '内圆角',
-    'counterbore': '平底沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
+    'counterbore': '平底沉孔', 'open_counterbore': '侧向开口沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
     'external_fillet': '外圆角', 'conical_chamfer': '圆弧边圆锥倒角',
 }
 STATES = {'needs_review': '待核对', 'validated_simple_geometry': '自动几何验证通过', 'human_confirmed': '已人工确认'}
@@ -78,6 +78,8 @@ def measurements(feature, faces):
              'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深',
              'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
+    if g.get('wall_condition')=='side_open':
+        parts.append('大孔侧壁向侧面开口，非完整圆周')
     if g.get('wall_condition')=='locally_interrupted_by_milled_surface':
         parts.append(f'孔壁被铣削台阶局部截断；轴向包络 {g["nominal_axial_extent_mm"]:.3f} mm（不等于完整壁深）')
     if g.get('chamfer_angle_deg') is not None:
