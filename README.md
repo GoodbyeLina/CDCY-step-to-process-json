@@ -2,7 +2,13 @@
 
 读取 STEP 文件，提取几何与加工特征，输出供 AI 推导加工工艺的结构化 JSON。项目范围为数据提取与输出；工艺推导和刀路生成由下游系统负责。
 
-当前正在建立项目基础结构，`code/` 暂无实现代码。
+当前已有 Analysis Situs 候选面识别验证脚本，尚未实现完整加工特征及尺寸 JSON 提取。
+
+```powershell
+./code/analysis_situs_probe.ps1 -InputPath '你的模型.step'
+```
+
+默认使用 `F:\Program Files\ASitus\asiExe.exe`，其他安装位置可传入 `-Executable`。输出集中在 `work/runs/analysis-situs/current/`，重复运行覆盖 `result.json` 和 `probe.log`。JSON 中的面数不是独立加工特征数量。
 
 本工作区采用固定目录，优先更新已有文件，避免每次编程或运行产生一套新文件。开发时遵守 [AGENTS.md](AGENTS.md)。
 
