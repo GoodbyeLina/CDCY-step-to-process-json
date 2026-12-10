@@ -60,6 +60,14 @@ Analysis Situs 候选面识别：
 
 支持 Windows PowerShell 5.1 与 PowerShell 7。临时 Tcl 脚本明确采用 UTF-8 无 BOM，避免旧版 PowerShell 默认 BOM 导致 `invalid command name "ï»¿set"`。可在安装了 Analysis Situs 的本机设置 `$env:CDCY_TEST_ASITUS='1'` 后运行上述测试，额外验证两个 PowerShell 宿主的真实整流程。
 
+核对批次问题时，查看 [issues 中文查找表](docs/issues中文查找表.md)。重新生成中文查找表与 10 个少量候选面模型的核对清单：
+
+```powershell
+./.venv/Scripts/python.exe ./code/review_lookup.py
+```
+
+清单写入 `data/output/batch/人工核对清单.md`，包含原始 STEP/JSON 链接、Analysis Situs 面编号、当前全部特征和尺寸，以及待填写结论。按候选面去重后 1～9 个筛选，优先少面数并减少镜像重复；会核对源文件和输出哈希，避免核对过期结果。它是反馈工作表，修改 Markdown 不会自动确认特征。
+
 人工确认独立保存在 `data/reviews/<STEP文件名>.review.json`，提取时自动加载，也可用 `--review` 指定文件。目前支持单面内圆角确认：记录源 STEP 的 SHA-256、Analysis Situs 面编号、几何指纹、半径和用户确认依据。文件、几何、候选对应关系或半径不一致时拒绝套用。已确认特征标记 `human_confirmed`，与自动验证分开统计，不补造设计公差。记录属于本地生产数据，按现有 `.gitignore` 不上传；请随原始资料保留。
 
 本工作区采用固定目录，优先更新已有文件，避免每次编程或运行产生一套新文件。开发时遵守 [AGENTS.md](AGENTS.md)。
