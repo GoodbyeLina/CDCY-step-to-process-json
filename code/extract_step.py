@@ -7,7 +7,7 @@ import shutil
 import tempfile
 
 from OCP.Bnd import Bnd_Box
-from OCP.BRep import BRep_Tool
+from OCP.BRep import BRep_Tool, BRep_Builder
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepCheck import BRepCheck_Analyzer
@@ -15,13 +15,12 @@ from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPCAFControl import STEPCAFControl_Reader
-from OCP.STEPControl import STEPControl_Reader
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDF import TDF_LabelSequence, TDF_Tool, TDF_AttributeIterator
 from OCP.TDocStd import TDocStd_Document
 from OCP.TopAbs import TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX
 from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Compound
 from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.XCAFDoc import (XCAFDoc_DocumentTool, XCAFDoc_Dimension,
                          XCAFDoc_GeomTolerance, XCAFDoc_Datum, XCAFDoc_DimTolTool)
@@ -64,7 +63,7 @@ def refs(label):
             "second": [label_id(second.Value(i)) for i in range(1, second.Length()+1)]}
 
 
-def read_pmi(filename):
+def read_pmi(filename, with_shape=False):
     reader = STEPCAFControl_Reader()
     reader.SetGDTMode(True)
     if reader.ReadFile(str(filename)) != IFSelect_RetDone:
@@ -74,9 +73,29 @@ def read_pmi(filename):
     if not reader.Transfer(doc):
         raise ValueError("XDE transfer failed")
     tool = XCAFDoc_DocumentTool.DimTolTool_s(doc.Main())
+    shapes = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    roots = TDF_LabelSequence()
+    shapes.GetFreeShapes(roots)
+    if roots.Length() == 0:
+        raise ValueError("XDE contains no shapes")
+    if roots.Length() == 1:
+        shape = shapes.GetShape_s(roots.Value(1))
+    else:
+        shape = TopoDS_Compound()
+        builder = BRep_Builder()
+        builder.MakeCompound(shape)
+        for i in range(1, roots.Length()+1):
+            builder.Add(shape, shapes.GetShape_s(roots.Value(i)))
+    face_map = mapped(shape, TopAbs_FACE)
+    edge_map = mapped(shape, TopAbs_EDGE)
+    edge_owners = {}
+    for fid in range(1, face_map.Extent()+1):
+        face_edges = mapped(face_map.FindKey(fid), TopAbs_EDGE)
+        for ei in range(1, face_edges.Extent()+1):
+            edge_owners.setdefault(edge_map.FindIndex(face_edges.FindKey(ei)), set()).add(fid)
     result = {"status": "not_found_by_xde", "dimensions": [],
               "geometric_tolerances": [], "datums": [], "legacy_dimtol_labels": [],
-              "association_namespace": "xde_label_ids; not geometry face_ids",
+              "association_namespace": "XDE labels linked by shared topology to geometry face_ids",
               "notes": ["Missing semantic PMI cannot be reconstructed from nominal geometry.",
                         "Graphical annotations and external drawings are not decoded."]}
     for getter, cls, key in [
@@ -101,6 +120,36 @@ def read_pmi(filename):
             obj = attribute.GetObject()
             item = {"label": label_id(label), "source": "STEP_semantic_PMI",
                     "shape_labels": refs(label)}
+            first, second = TDF_LabelSequence(), TDF_LabelSequence()
+            tool.GetRefShapeLabel_s(label, first, second)
+            item["targets"] = []
+            for role, targets in (("first", first), ("second", second)):
+                for j in range(1, targets.Length()+1):
+                    target = targets.Value(j)
+                    target_shape = shapes.GetShape_s(target)
+                    ids = []
+                    missing = 0
+                    if not target_shape.IsNull():
+                        target_faces = mapped(target_shape, TopAbs_FACE)
+                        for k in range(1, target_faces.Extent()+1):
+                            fid = face_map.FindIndex(target_faces.FindKey(k))
+                            if fid:
+                                ids.append(fid)
+                            else:
+                                missing += 1
+                        if not target_faces.Extent():
+                            target_edges = mapped(target_shape, TopAbs_EDGE)
+                            for k in range(1, target_edges.Extent()+1):
+                                eid = edge_map.FindIndex(target_edges.FindKey(k))
+                                if eid:
+                                    ids.extend(edge_owners[eid])
+                                else:
+                                    missing += 1
+                    item["targets"].append({"role": role, "label": label_id(target),
+                                            "face_ids": sorted(set(ids)),
+                                            "target_shape_type": None if target_shape.IsNull() else target_shape.ShapeType().name,
+                                            "status": "mapped_by_shared_topology" if ids and not missing else "unresolved_or_partial",
+                                            "unmapped_face_count": missing})
             if key == "dimensions":
                 vals = obj.GetValues()
                 item.update(type=str(obj.GetType()),
@@ -136,22 +185,16 @@ def read_pmi(filename):
         result["status"] = "semantic_pmi_present"
     result["design_tolerances"] = None if result["status"] == "not_found_by_xde" else "see_records"
     result["coverage"] = "core_values_and_label_associations; advanced PMI modifiers may require additional decoding"
-    return result
+    return (result, shape) if with_shape else result
 
 
-def extract(filename):
+def extract(filename, analysis_situs_result=None):
     source = Path(filename).resolve()
     # Keep all kernel IO on ASCII paths; source stays read-only.
     with tempfile.TemporaryDirectory(prefix="cdcy-geometry-") as scratch:
         local = Path(scratch) / "input.step"
         shutil.copyfile(source, local)
-        reader = STEPControl_Reader()
-        if reader.ReadFile(str(local)) != IFSelect_RetDone:
-            raise ValueError("Cannot read STEP")
-        reader.SetSystemLengthUnit(1.0)  # OCCT unit: millimetres
-        if reader.TransferRoots() == 0:
-            raise ValueError("No transferable geometry")
-        shape = reader.OneShape()
+        pmi, shape = read_pmi(local, with_shape=True)
         if shape.IsNull():
             raise ValueError("Empty geometry")
         faces, edges, vertices = (mapped(shape, k) for k in (TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX))
@@ -171,7 +214,7 @@ def extract(filename):
                    "area_mm2": props.Mass(), "centroid_mm": xyz(props.CentreOfMass()),
                    "bbox_mm": bounds(face), "edge_ids": ids,
                    "kernel_tolerance_mm": BRep_Tool.Tolerance_s(face),
-                   "geometry": {}, "design_tolerance": None}
+                   "geometry": {}, "pmi_refs": []}
             geo = rec["geometry"]
             if kind == "Plane":
                 plane = surf.Plane()
@@ -219,13 +262,12 @@ def extract(filename):
         BRepGProp.VolumeProperties_s(shape, props)
         area = GProp_GProps()
         BRepGProp.SurfaceProperties_s(shape, area)
-        pmi = read_pmi(local)
-        result = {"schema": "cdcy.step-geometry.v1", "source": {"filename": source.name,
+        result = {"schema": "cdcy.step-geometry.v2", "source": {"filename": source.name,
                   "sha256": hashlib.sha256(source.read_bytes()).hexdigest()},
                   "units": {"length": "mm", "area": "mm2", "volume": "mm3", "angle": "rad"},
                   "coordinate_system": "imported STEP model coordinates; not a machining setup",
                   "geometry_origin": "OCCT computed nominal geometry, not design dimension annotations",
-                  "face_id_namespace": "OCCT 7.8 import of this source; Analysis Situs correspondence is unverified",
+                  "face_id_namespace": "OCCT 7.8 XDE import; PMI targets share this topology",
                   "shape_valid": BRepCheck_Analyzer(shape).IsValid(),
                   "overall": {"axis_aligned_bbox_mm": bounds(shape), "signed_volume_mm3": props.Mass(),
                               "surface_area_mm2": area.Mass(), "volume_centroid_mm": xyz(props.CentreOfMass()),
@@ -236,8 +278,14 @@ def extract(filename):
                   "pmi": pmi,
                   "limitations": ["Kernel tolerances are not manufacturing tolerances.",
                                   "Bounding boxes and face axial spans are not automatically machining dimensions.",
-                                  "Features and semantic PMI are not yet mapped to these face IDs.",
                                   "Assembly instances are imported as combined geometry; no BOM hierarchy is exported."]}
+        if analysis_situs_result is not None:
+            from step_features import associate
+            result["manufacturing"] = associate(result, shape, analysis_situs_result)
+        for record in pmi["dimensions"] + pmi["geometric_tolerances"] + pmi["datums"]:
+            for target in record["targets"]:
+                for fid in target["face_ids"]:
+                    face_records[fid-1].setdefault("pmi_refs", []).append(record["label"])
         # Reject non-finite geometry rather than emitting invalid JSON.
         json.dumps(result, allow_nan=False)
         return result
@@ -246,11 +294,13 @@ def extract(filename):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
+    parser.add_argument("--analysis-situs-result", type=Path,
+                        help="Candidate JSON accompanied by exported model.brep and aag.json")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1]/"work/runs/step-extraction/current/geometry.json")
     args = parser.parse_args()
     if args.output.resolve() == args.input.resolve():
         parser.error("Output must not overwrite the source STEP")
-    data = extract(args.input)
+    data = extract(args.input, args.analysis_situs_result)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     staging = args.output.with_suffix(args.output.suffix + ".tmp")
     staging.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")

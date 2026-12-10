@@ -2,7 +2,7 @@
 
 读取 STEP 文件，提取几何与加工特征，输出供 AI 推导加工工艺的结构化 JSON。项目范围为数据提取与输出；工艺推导和刀路生成由下游系统负责。
 
-当前支持两项独立提取：OCCT 几何尺寸与语义 PMI，以及 Analysis Situs 候选面识别。两者的面编号尚未建立可靠映射，不能直接按编号合并。
+当前支持 OCCT 几何尺寸与语义 PMI 提取、Analysis Situs 候选面识别，以及基于几何验证的孔和长圆槽分组。程序不调用 AI。
 
 使用现有 Python 环境提取几何与公差：
 
@@ -12,7 +12,7 @@
 
 默认输出 `work/runs/step-extraction/current/geometry.json`，可用 `--output` 指定位置。包括包围盒、体积、面积、面/边/点数据、圆柱直径与轴线、轴向跨度和邻接关系。几何尺寸统一为 mm。依赖版本见 `code/requirements.txt`，当前工作区已有安装，无须新建环境。
 
-PMI 使用 XDE 读取文件中的语义尺寸、公差和基准信息。已验证直径尺寸、上下偏差、平面度数值及其 XDE 目标标签回读。没有读到语义 PMI 时明确输出 `not_found_by_xde` 和空值，不从几何推测形位公差。复杂修饰符、图形 PMI、外部图纸解读和 PMI 到几何面编号映射尚未完成；模型内核容差与加工公差分别记录。
+PMI 使用 XDE 读取文件中的语义尺寸、公差和基准信息，并通过共享拓扑关联到面。已验证直径尺寸、上下偏差、平面度数值及其面/特征目标关联。没有读到语义 PMI 时明确输出 `not_found_by_xde` 和空值，不从几何推测形位公差。复杂修饰符、图形 PMI 和外部图纸解读尚未完成；模型内核容差与加工公差分别记录。跨特征的多目标尺寸保留原始角色与关联，不推断为单个孔的尺寸公差。
 
 运行验证测试：
 
@@ -27,6 +27,19 @@ Analysis Situs 候选面识别：
 ```
 
 默认使用 `F:\Program Files\ASitus\asiExe.exe`，其他安装位置可传入 `-Executable`。输出集中在 `work/runs/analysis-situs/current/`，重复运行覆盖 `result.json` 和 `probe.log`。JSON 中的面数不是独立加工特征数量。
+
+将候选面、尺寸和公差合并：
+
+```powershell
+./code/analysis_situs_probe.ps1 -InputPath '你的模型.step' -OutputDirectory work/runs/feature-association/current -ExportGeometry
+./.venv/Scripts/python.exe ./code/extract_step.py '你的模型.step' --analysis-situs-result work/runs/feature-association/current/result.json --output work/runs/feature-association/current/features.json
+```
+
+`-ExportGeometry` 额外保留 `model.brep` 和 `aag.json`，用于检查实际模型及候选面编号。程序核对源文件和导出文件哈希、AAG 邻接关系，再以几何特征签名双向唯一匹配面；重合、歧义或暂不支持的曲面不自动配对。
+
+`features.json` 的 `manufacturing.features` 包含特征类型、组成面、尺寸、位置/轴线、验证状态和 PMI 引用。支持简单圆通孔、平底盲孔、圆柱轴段、长圆通槽及平底长圆型腔；一般型腔、复杂相交特征和无法验证的圆角保留 `needs_review`。深度只在完整边界和端部检查通过后填写。`pmi` 保留源标注及目标关联；未分组和未映射候选另行列出，不能把部分覆盖当作全零件识别完成。
+
+上述命令无界面运行，重复运行更新当前结果。批量遍历目录、断点续跑尚未实现；为不同零件指定不同输出目录可避免结果互相覆盖。
 
 本工作区采用固定目录，优先更新已有文件，避免每次编程或运行产生一套新文件。开发时遵守 [AGENTS.md](AGENTS.md)。
 

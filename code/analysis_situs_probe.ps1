@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$InputPath,
     [string]$Executable = 'F:\Program Files\ASitus\asiExe.exe',
-    [string]$OutputDirectory = "$PSScriptRoot/../work/runs/analysis-situs/current"
+    [string]$OutputDirectory = "$PSScriptRoot/../work/runs/analysis-situs/current",
+    [switch]$ExportGeometry
 )
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $InputPath).Path
@@ -13,6 +14,7 @@ $scratch = Join-Path $env:TEMP ('cdcy-asitus-' + [guid]::NewGuid().ToString('N')
 if ($scratch -match '[^\x00-\x7F]|\s') { throw 'TEMP must have an ASCII path without spaces.' }
 New-Item -ItemType Directory -Path $scratch | Out-Null
 $oldScripts = $env:ASI_TCL_SCRIPTS
+$oldExport = $env:CDCY_EXPORT_GEOMETRY
 try {
     Copy-Item -LiteralPath $source -Destination "$scratch/input.step"
     @'
@@ -30,9 +32,14 @@ foreach cmd {recognize-shafts recognize-holes recognize-cavities recognize-blend
     flush $f
 }
 close $f
+if {$env(CDCY_EXPORT_GEOMETRY) eq "1"} {
+    dump-aag-json "$base/aag.json"
+    save-brep "$base/model.brep"
+}
 exit
 '@ | Set-Content -LiteralPath "$scratch/probe.tcl" -Encoding utf8
     $env:ASI_TCL_SCRIPTS = (Join-Path (Split-Path $exe) 'tcl').Replace('\','/')
+    $env:CDCY_EXPORT_GEOMETRY = if ($ExportGeometry) { '1' } else { '0' }
     $process = Start-Process -FilePath $exe -ArgumentList ('/runscript=' + "$scratch/probe.tcl".Replace('\','/')) -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden -RedirectStandardOutput "$scratch/stdout.log" -RedirectStandardError "$scratch/stderr.log" -PassThru
     if (-not $process.WaitForExit(60000)) {
         $process.Kill(); $process.WaitForExit()
@@ -61,10 +68,18 @@ exit
         result_kind='candidate_face_sets_not_individual_features'
         recognition=$sets
     }
+    if ($ExportGeometry) {
+        Copy-Item -LiteralPath "$scratch/aag.json","$scratch/model.brep" -Destination $output -Force
+        $result['geometry_export'] = @{
+            brep_sha256=(Get-FileHash "$output/model.brep" -Algorithm SHA256).Hash
+            aag_sha256=(Get-FileHash "$output/aag.json" -Algorithm SHA256).Hash
+        }
+    }
     $result | ConvertTo-Json -Depth 6 | Set-Content "$output/result.json" -Encoding utf8
     Write-Output "$output/result.json"
 } finally {
     $env:ASI_TCL_SCRIPTS = $oldScripts
+    $env:CDCY_EXPORT_GEOMETRY = $oldExport
     $resolvedScratch = [IO.Path]::GetFullPath($scratch)
     $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
     if ($resolvedScratch.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and (Split-Path $resolvedScratch -Leaf) -like 'cdcy-asitus-*') {

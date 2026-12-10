@@ -3,7 +3,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from extract_step import extract, mapped
+from extract_step import extract, mapped, read_pmi
+from step_features import group_features, match_faces
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
 from OCP.gp import gp_Ax2, gp_Pnt, gp_Dir
 from OCP.IFSelect import IFSelect_RetDone
@@ -114,6 +117,128 @@ class ExtractionTests(unittest.TestCase):
         self.assertAlmostEqual(dimensions[0]['values'][0], 10)
         self.assertAlmostEqual(dimensions[0]['plus_minus']['upper_tolerance'], 0.1)
         self.assertAlmostEqual(dimensions[0]['plus_minus']['lower_tolerance'], 0.05)
+        self.assertTrue(dimensions[0]['targets'][0]['face_ids'])
+        self.assertEqual(dimensions[0]['targets'][0]['status'], 'mapped_by_shared_topology')
+        _, loaded_shape = read_pmi(self.path, with_shape=True)
+        side_ids = {f['id'] for f in data['faces'] if f['surface_type'] == 'Cylinder'}
+        features = group_features(data, loaded_shape, {'recognize-shafts': side_ids})
+        self.assertEqual(len(features), 1)
+        self.assertEqual(features[0]['status'], 'validated_simple_geometry')
+        self.assertEqual({r['kind'] for r in features[0]['pmi_refs']}, {'dimensions', 'geometric_tolerances'})
+        self.assertEqual(dimensions[0]['feature_links'][0]['feature_id'], features[0]['id'])
+
+    def group_holes(self):
+        data = extract(self.path)
+        _, shape = read_pmi(self.path, with_shape=True)
+        candidates = {f['id'] for f in data['faces'] if f['surface_type'] == 'Cylinder'}
+        return group_features(data, shape, {'recognize-holes': candidates})
+
+    def test_two_separate_through_holes(self):
+        block = BRepPrimAPI_MakeBox(40, 30, 20).Shape()
+        for x, radius in ((10, 3), (30, 4)):
+            cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, 15, -1), gp_Dir(0, 0, 1)), radius, 22).Shape()
+            block = BRepAlgoAPI_Cut(block, cutter).Shape()
+        self.write(block)
+        features = self.group_holes()
+        self.assertEqual(len(features), 2)
+        self.assertEqual(sorted(f['geometry']['diameter_mm'] for f in features), [6, 8])
+        for feature in features:
+            self.assertEqual(feature['type'], 'through_hole')
+            self.assertEqual(feature['status'], 'validated_simple_geometry')
+            self.assertAlmostEqual(feature['geometry']['depth_mm'], 20)
+
+    def test_flat_bottom_blind_hole(self):
+        block = BRepPrimAPI_MakeBox(30, 30, 20).Shape()
+        cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15, 15, 8), gp_Dir(0, 0, 1)), 3, 13).Shape()
+        self.write(BRepAlgoAPI_Cut(block, cutter).Shape())
+        feature, = self.group_holes()
+        self.assertEqual(feature['type'], 'flat_bottom_blind_hole')
+        self.assertAlmostEqual(feature['geometry']['depth_mm'], 12)
+        self.assertEqual(len(feature['support_face_ids']), 1)
+
+    def test_rotated_through_hole(self):
+        block = BRepPrimAPI_MakeBox(30, 30, 30).Shape()
+        cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-1, 15, 15), gp_Dir(1, 0, 0)), 3, 32).Shape()
+        self.write(BRepAlgoAPI_Cut(block, cutter).Shape())
+        feature, = self.group_holes()
+        self.assertEqual(feature['type'], 'through_hole')
+        self.assertAlmostEqual(feature['geometry']['depth_mm'], 30)
+        self.assertEqual(feature['geometry']['axis_direction'], [1, 0, 0])
+
+    def test_outer_cylinder_is_not_a_hole(self):
+        self.write(BRepPrimAPI_MakeCylinder(5, 20).Shape())
+        feature, = self.group_holes()
+        self.assertEqual(feature['status'], 'needs_review')
+        self.assertIsNone(feature['geometry']['depth_mm'])
+
+    def test_intersecting_holes_not_assigned_simple_depth(self):
+        block = BRepPrimAPI_MakeBox(30, 30, 20).Shape()
+        for x in (13, 17):
+            cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, 15, -1), gp_Dir(0, 0, 1)), 3, 22).Shape()
+            block = BRepAlgoAPI_Cut(block, cutter).Shape()
+        self.write(block)
+        for feature in self.group_holes():
+            self.assertEqual(feature['status'], 'needs_review')
+            self.assertIsNone(feature['geometry']['depth_mm'])
+
+    def slot_case(self, bottom, expected_type, expected_depth):
+        block = BRepPrimAPI_MakeBox(40, 30, 20).Shape()
+        cutter = BRepPrimAPI_MakeBox(gp_Pnt(12, 12, bottom), 10, 6, 22-bottom).Shape()
+        for x in (12, 22):
+            cap = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, 15, bottom), gp_Dir(0,0,1)), 3, 22-bottom).Shape()
+            cutter = BRepAlgoAPI_Fuse(cutter, cap).Shape()
+        self.write(BRepAlgoAPI_Cut(block, cutter).Shape())
+        data = extract(self.path)
+        _, shape = read_pmi(self.path, with_shape=True)
+        walls = set()
+        for f in data['faces']:
+            if f['surface_type'] == 'Cylinder':
+                walls.add(f['id'])
+            elif f['surface_type'] == 'Plane' and any(abs(f['centroid_mm'][1]-y) < 1e-5 for y in (12,18)):
+                walls.add(f['id'])
+        feature, = group_features(data, shape, {'recognize-cavities': walls})
+        self.assertEqual(feature['type'], expected_type)
+        self.assertEqual(feature['status'], 'validated_simple_geometry')
+        self.assertAlmostEqual(feature['geometry']['width_mm'], 6)
+        self.assertAlmostEqual(feature['geometry']['overall_length_mm'], 16)
+        self.assertAlmostEqual(feature['geometry']['depth_mm'], expected_depth)
+
+    def test_through_obround_slot(self):
+        self.slot_case(-1, 'through_obround_slot', 20)
+
+    def test_flat_bottom_obround_pocket(self):
+        self.slot_case(8, 'flat_bottom_obround_pocket', 12)
+
+    def test_face_mapping_does_not_assume_same_indices(self):
+        shape = BRepPrimAPI_MakeBox(10, 20, 30).Shape()
+        original = mapped(shape, TopAbs_FACE)
+        reversed_map = TopTools_IndexedMapOfShape()
+        for i in range(original.Extent(), 0, -1):
+            reversed_map.Add(original.FindKey(i))
+        mapping, unresolved = match_faces(original, reversed_map)
+        self.assertFalse(unresolved)
+        self.assertEqual(mapping, {i: 7-i for i in range(1, 7)})
+
+    def test_coincident_faces_are_left_ambiguous(self):
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+        shape = BRepPrimAPI_MakeBox(10, 20, 30).Shape()
+        original = mapped(shape, TopAbs_FACE)
+        copied = mapped(BRepBuilderAPI_Copy(shape).Shape(), TopAbs_FACE)
+        duplicates = TopTools_IndexedMapOfShape()
+        for face_map in (original, copied):
+            for i in range(1, face_map.Extent()+1):
+                duplicates.Add(face_map.FindKey(i))
+        mapping, unresolved = match_faces(original, duplicates)
+        self.assertFalse(mapping)
+        self.assertEqual(len(unresolved), 6)
+
+    def test_mismatched_candidates_rejected(self):
+        import json
+        self.write(BRepPrimAPI_MakeBox(10, 20, 30).Shape())
+        path = Path(self.temp.name)/'result.json'
+        path.write_text(json.dumps({'source_sha256': '0'*64}))
+        with self.assertRaisesRegex(ValueError, 'different source STEP'):
+            extract(self.path, path)
 
 
 if __name__ == '__main__':
