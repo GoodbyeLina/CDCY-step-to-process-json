@@ -157,7 +157,7 @@ def model_summary(data):
 
 def run_batch(input_dir, output_dir, *, executable, pwsh, reviews=None, recursive=True,
               force=False, retry_failed=False, timeout=180, keep_debug=False,
-              worker=process_model, engine_key=None):
+              worker=process_model, engine_key=None, only=None):
     input_root, output = Path(input_dir).resolve(), Path(output_dir).resolve()
     if not input_root.is_dir():
         raise ValueError(f'Input folder does not exist: {input_root}')
@@ -180,6 +180,9 @@ def run_batch(input_dir, output_dir, *, executable, pwsh, reviews=None, recursiv
                         if p.is_file() and not p.is_symlink() and p.suffix.lower() in ('.step', '.stp')
                         and inside(p.resolve(), input_root) and not inside(p.resolve(), output)), key=lambda p: p.relative_to(input_root).as_posix().casefold())
         old = {item['relative_source']: item for item in previous.get('items', [])}
+        selected_names={str(name).replace('\\','/') for name in only} if only else None
+        if selected_names and selected_names-{p.relative_to(input_root).as_posix() for p in files}:
+            raise ValueError('--only contains files not found in the input folder')
         engine = engine_key or pipeline_key(Path(executable), pwsh)
         items = []
         manifest = {'schema': SCHEMA, 'input_root': str(input_root), 'output_root': str(output),
@@ -217,7 +220,8 @@ def run_batch(input_dir, output_dir, *, executable, pwsh, reviews=None, recursiv
                 entry = {'relative_source': relative, 'output': destination.relative_to(output).as_posix(),
                          'state': 'processing', 'outcome': 'processing'}
                 prior = old.get(relative, {})
-                if retry_failed and prior.get('state') not in ('failed', 'processing'):
+                if ((selected_names is not None and relative not in selected_names) or
+                        (retry_failed and prior.get('state') not in ('failed', 'processing'))):
                     entry = {**prior, **{'relative_source': relative, 'outcome': 'not_selected'}}
                     entry.setdefault('state', 'not_processed')
                     items.append(entry); save()
@@ -294,6 +298,7 @@ def main():
     parser.add_argument('--retry-failed', action='store_true')
     parser.add_argument('--timeout', type=int, default=180, help='Maximum seconds per recognition/extraction stage')
     parser.add_argument('--keep-debug', action='store_true')
+    parser.add_argument('--only', action='append', help='Process only this input-relative filename; repeat for multiple models')
     args = parser.parse_args()
     args.powershell = shutil.which(args.powershell) if args.powershell else None
     if not args.powershell or not args.executable.is_file():
@@ -302,7 +307,7 @@ def main():
         manifest = run_batch(args.input_dir, args.output, executable=args.executable.resolve(),
                              pwsh=args.powershell, reviews=args.reviews_dir, recursive=not args.no_recursive,
                              force=args.force, retry_failed=args.retry_failed,
-                             timeout=args.timeout, keep_debug=args.keep_debug)
+                             timeout=args.timeout, keep_debug=args.keep_debug, only=args.only)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(2, f'Batch error: {error}\n')
     print(json.dumps(manifest['counts'], ensure_ascii=False), flush=True)

@@ -6,7 +6,7 @@
 
 | issue 原文 | 中文含义 | 核对要点 | 特征记录次数 | 涉及模型数 |
 | --- | --- | --- | ---: | ---: |
-| `connected_candidates_do_not_define_a_verified_machining_feature` | 候选面已连通，但加工特征尚未确认 | 确定是圆角、槽、型腔还是其他结构，并核对组成面；这主要反映规则覆盖不足。 | 553 | 42 |
+| `connected_candidates_do_not_define_a_verified_machining_feature` | 候选面已连通，但加工特征尚未确认 | 确定是圆角、槽、型腔还是其他结构，并核对组成面；这主要反映规则覆盖不足。 | 551 | 41 |
 | `end_condition_unresolved` | 端部开口或底部状态未确定 | 查看两端是否贯通、有平底、锥底、台阶或与其他结构相交。 | 202 | 34 |
 | `not_a_simple_open_or_flat_bottom_hole` | 尚不能确定为简单通孔或平底盲孔 | 确认实际孔型，例如锥底孔、台阶孔、复杂孔，或候选本身不是孔。 | 194 | 31 |
 | `incomplete_or_intersected_cylinder_wall` | 圆柱壁不完整或可能存在相交结构 | 核对是否为相交孔、半孔、被切开的圆柱面，或候选面分组不完整。 | 41 | 14 |

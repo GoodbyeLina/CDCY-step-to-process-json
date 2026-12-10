@@ -105,6 +105,17 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.run_batch()['counts']['processed'], 1)
         self.assertEqual(self.run_batch(force=True)['counts']['processed'], 1)
 
+    def test_only_selected_model_is_reprocessed(self):
+        self.model('a.step'); self.model('b.step')
+        self.run_batch()
+        old_hash=sha256(self.output/'models/b.step.json')
+        result=self.run_batch(only=['a.step'],engine_key='new-code')
+        self.assertEqual(result['counts']['processed'],1)
+        self.assertEqual(result['counts']['not_selected'],1)
+        self.assertEqual(old_hash,sha256(self.output/'models/b.step.json'))
+        with self.assertRaisesRegex(ValueError,'not found'):
+            self.run_batch(only=['missing.step'])
+
     def test_interruption_preserves_prior_results_and_resumes(self):
         from unittest.mock import patch
         a = self.model('a.step'); b = self.model('b.step'); self.model('c.step')

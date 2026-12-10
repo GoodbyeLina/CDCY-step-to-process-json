@@ -25,6 +25,7 @@ TYPES = {
     'flat_bottom_obround_pocket': '平底长圆型腔', 'cavity_candidate_group': '槽腔候选面组',
     'blend_candidate_group': '圆角候选面组', 'internal_fillet': '内圆角',
     'counterbore': '平底沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
+    'external_fillet': '外圆角', 'conical_chamfer': '圆弧边圆锥倒角',
 }
 STATES = {'needs_review': '待核对', 'validated_simple_geometry': '自动几何验证通过', 'human_confirmed': '已人工确认'}
 SURFACES = {'Cylinder': '圆柱面', 'Plane': '平面', 'Cone': '圆锥面', 'Sphere': '球面',
@@ -74,8 +75,11 @@ def measurements(feature, faces):
              'overall_length_mm': '总长', 'depth_mm': '深度', 'axial_span_mm': '轴向跨度',
              'pilot_diameter_mm':'小孔直径', 'counterbore_diameter_mm':'沉孔直径',
              'counterbore_depth_mm':'沉孔深', 'total_depth_mm':'总轴向长度',
-             'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深'}
+             'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深',
+             'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
+    if g.get('chamfer_angle_deg') is not None:
+        parts.append(f'倒角半角 {g["chamfer_angle_deg"]:.3f}°（圆锥顶角 {g["cone_included_angle_deg"]:.3f}°）')
     if not parts:
         info = []
         for fid in feature['face_ids']:
@@ -170,7 +174,7 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None, pres
                   f'> 模型：{row["relative"]}', '>',
                   '> Fxxxx（面……）：确认为……；组成面……；尺寸沿用程序值 / 应为……。', '>',
                   '> 漏识别结构：无 / 面……属于……。', '']
-    lines += ['---', '', '这是核对工作表，不是程序可自动执行的人工确认 JSON。直接修改本表不会改变识别结果；你反馈结论后再写入有源文件绑定和几何校验的确认记录。目前已支持内圆角、完整平底沉孔和钻尖锥底盲孔的确认导入；其他类型仍需对应验证，不能只改类型字段冒充已确认。', '']
+    lines += ['---', '', '这是核对工作表，不是程序可自动执行的人工确认 JSON。直接修改本表不会改变识别结果；你反馈结论后再写入有源文件绑定和几何校验的确认记录。目前已支持内/外圆角、圆锥倒角、完整平底沉孔和钻尖锥底盲孔的确认导入；其他类型仍需对应验证，不能只改类型字段冒充已确认。', '']
     issue_output = Path(issue_output or ROOT/'docs/issues中文查找表.md')
     selection_output = Path(selection_output or batch_dir/'人工核对清单.md')
     for path, content in ((issue_output, lookup), (selection_output, lines)):

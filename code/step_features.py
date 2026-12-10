@@ -81,6 +81,75 @@ def face_fingerprint(face):
     return hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
 
 
+def conical_chamfer_geometry(data, shape, fid):
+    face=TopoDS.Face_s(mapped(shape,TopAbs_FACE).FindKey(fid))
+    surf=BRepAdaptor_Surface(face,True)
+    if surf.GetType().name != 'GeomAbs_Cone':
+        raise ValueError('Conical chamfer review requires a cone surface')
+    cone=surf.Cone()
+    angle=abs(cone.SemiAngle())
+    if not 0 < angle < math.pi/2:
+        raise ValueError('Invalid cone angle')
+    p,d=canonical_axis(xyz(cone.Location()),xyz(cone.Axis().Direction()))
+    u=(surf.FirstUParameter()+surf.LastUParameter())/2
+    points=[xyz(surf.Value(u,v)) for v in (surf.FirstVParameter(),surf.LastVParameter())]
+    ts=[dot(q,d) for q in points]
+    radii=[norm(sub(q,[p[j]+t*d[j] for j in range(3)])) for q,t in zip(points,ts)]
+    height,delta=abs(ts[1]-ts[0]),abs(radii[1]-radii[0])
+    if min(radii)<=1e-5 or min(height,delta)<=1e-5 or not close(delta,height*math.tan(angle)):
+        raise ValueError('Chamfer is not a finite conical strip')
+    records={f['id']:f for f in data['faces']}
+    edges={e['id']:e for e in data['edges']}
+    rings=[e for e in (edges[i] for i in records[fid]['edge_ids']) if e.get('curve_type')=='Circle']
+    sweeps=[]
+    for radius,t in zip(radii,ts):
+        matching=[e for e in rings if close(e['radius_mm'],radius) and
+                  norm(sub(e['center_mm'],[p[j]+t*d[j] for j in range(3)]))<1e-5]
+        if not matching:
+            raise ValueError('Chamfer has no matching circular boundary')
+        sweeps.append(sum(e['length_mm'] for e in matching)/radius)
+    if not close(*sweeps) or not close(records[fid]['area_mm2'],sum(radii)/2*math.hypot(height,delta)*sweeps[0],1e-5):
+        raise ValueError('Chamfer is an incomplete or irregular conical strip')
+    mates=[]
+    for i in records[fid]['adjacent_face_ids']:
+        f=records[i]
+        if f['surface_type']=='Cylinder':
+            g=f['geometry']; q,e=canonical_axis(g['axis_point_mm'],g['axis_direction'])
+            if norm(sub(p,q))<1e-5 and norm(sub(d,e))<1e-8 and any(close(g['radius_mm'],r) for r in radii):
+                mates.append(i)
+    if not mates:
+        raise ValueError('Chamfer has no matching adjoining cylinder')
+    return {'axis_point_mm':p,'axis_direction':d,'radius_bounds_mm':sorted(radii),
+            'axial_setback_mm':height,'radial_setback_mm':delta,
+            'chamfer_angle_deg':angle*180/math.pi,'cone_included_angle_deg':2*angle*180/math.pi,
+            'angle_definition':'cone generatrix to axis; distinct from cone included angle',
+            'c_size_mm':height if close(height,delta) and close(angle,math.pi/4) else None,
+            'adjacent_cylindrical_face_ids':mates,'dimensions_source':'computed_from_geometry'}
+
+
+def relink_pmi(data, features):
+    for feature in features:
+        feature['pmi_refs']=[]
+        feature['design_tolerances']=None
+    for kind in ('dimensions','geometric_tolerances','datums'):
+        for item in data['pmi'][kind]:
+            item['feature_links']=[]
+            for target in item['targets']:
+                for feature in features:
+                    overlap=set(target['face_ids']) & set(feature['face_ids']+feature['support_face_ids'])
+                    if not overlap:
+                        continue
+                    item['feature_links'].append({'feature_id':feature['id'],'role':target['role'],
+                                                 'matched_face_ids':sorted(overlap),
+                                                 'relation':'source_PMI_target_overlap_not_inferred_applicability'})
+                    feature['pmi_refs'].append({'kind':kind,'label':item['label'],'role':target['role']})
+                    if kind=='geometric_tolerances' or (kind=='dimensions' and
+                            (item['plus_minus'] is not None or item['limits'] is not None or item['has_class_of_tolerance'])):
+                        if feature['design_tolerances'] is None:
+                            feature['design_tolerances']=[]
+                        feature['design_tolerances'].append({'kind':kind,'label':item['label']})
+
+
 def _open_end(data, shape, wall_ids, center, radius, direction):
     """Check a complete circular mouth against surrounding planar faces."""
     edges = mapped(shape, TopAbs_EDGE)
@@ -249,7 +318,7 @@ def apply_reviews(data, shape, review_path):
                 raise ValueError('Compound review has no unique shoulder/bottom candidate')
             compound_pending.append((record,donors,anchors[0],geometry,roles,sorted(ids)))
             continue
-        if record.get('type') != 'internal_fillet':
+        if record.get('type') not in ('internal_fillet','external_fillet','conical_chamfer'):
             raise ValueError('Unsupported or unattributed review decision')
         asi_id = record['analysis_situs_face_id']
         fid = mapping.get(asi_id)
@@ -260,26 +329,49 @@ def apply_reviews(data, shape, review_path):
         if face_fingerprint(face) != record['face_fingerprint']:
             raise ValueError('Reviewed face geometry changed; confirmation must be renewed')
         geom = data['faces'][fid-1]['geometry']
-        radius = record['radius_mm']
-        if (isinstance(radius, bool) or not isinstance(radius, (float, int)) or
-                not math.isfinite(radius) or radius <= 0 or not close(radius, geom.get('radius_mm', -1))):
-            raise ValueError('Confirmed radius disagrees with measured geometry')
-        if data['faces'][fid-1]['surface_type'] != 'Cylinder' or face.Orientation().name != 'TopAbs_REVERSED':
-            raise ValueError('An internal cylindrical fillet requires an inward cylindrical face')
-        matches = [f for f in manufacturing['features'] if f['face_ids'] == [fid] and
+        if record['type']=='conical_chamfer':
+            geometry=conical_chamfer_geometry(data,shape,fid)
+            if 'reported_cone_included_angle_deg' in record and not close(record['reported_cone_included_angle_deg'],geometry['cone_included_angle_deg']):
+                raise ValueError('Reported cone included angle disagrees with geometry')
+        else:
+            radius = record['radius_mm']
+            if (isinstance(radius, bool) or not isinstance(radius, (float, int)) or
+                    not math.isfinite(radius) or radius <= 0 or not close(radius, geom.get('radius_mm', -1))):
+                raise ValueError('Confirmed radius disagrees with measured geometry')
+            expected_orientation='TopAbs_REVERSED' if record['type']=='internal_fillet' else 'TopAbs_FORWARD'
+            if data['faces'][fid-1]['surface_type'] != 'Cylinder' or face.Orientation().name != expected_orientation:
+                raise ValueError('Confirmed fillet inner/outer orientation disagrees with geometry')
+            geometry={key:geom[key] for key in ('radius_mm','axial_span_mm','axis_point_mm','axis_direction','axial_endpoints_mm')}
+        matches = [f for f in manufacturing['features'] if fid in f['face_ids'] and
                    f['type'] == 'blend_candidate_group' and f['status'] == 'needs_review']
         if len(matches) != 1:
             raise ValueError('Review no longer corresponds to one unresolved blend candidate')
-        pending.append((matches[0], record, geom))
-    for feature, record, geom in pending:
-        feature['type'] = 'internal_fillet'
-        feature['status'] = 'human_confirmed'
-        feature['automatic_issues_before_review'] = feature['issues']
-        feature['issues'] = []
-        feature['geometry'].update(radius_mm=geom['radius_mm'], axial_span_mm=geom['axial_span_mm'],
-                                   axis_point_mm=geom['axis_point_mm'], axis_direction=geom['axis_direction'],
-                                   axial_endpoints_mm=geom['axial_endpoints_mm'])
-        feature['human_confirmation'] = record
+        pending.append((matches[0], record, geometry, fid))
+    next_id=max((int(f['id'][1:]) for f in manufacturing['features'] if f['id'][1:].isdigit()),default=0)+1
+    by_group={}
+    for feature,record,geometry,fid in pending:
+        by_group.setdefault(feature['id'],[]).append((record,geometry,fid))
+    for group_id,decisions in by_group.items():
+        original=next(f for f in manufacturing['features'] if f['id']==group_id)
+        remainder=sorted(set(original['face_ids'])-{fid for _,_,fid in decisions})
+        replacements=[]
+        if remainder:
+            replacements.append({**original,'face_ids':remainder,
+                                 'geometry':{'note':'Remaining unconfirmed faces of a split candidate group'},
+                                 'supersedes_feature_ids':[group_id]})
+        for record,geometry,fid in sorted(decisions,key=lambda item:item[2]):
+            if not replacements:
+                new_id=group_id
+            else:
+                new_id=f'F{next_id:04d}'; next_id+=1
+            replacements.append({'id':new_id,'type':record['type'],'status':'human_confirmed',
+                                 'face_ids':[fid],'support_face_ids':[], 'geometry':geometry,
+                                 'source_command':original['source_command'] if 'source_command' in original else 'human_review',
+                                 'supersedes_feature_ids':[group_id], 'issues':[],
+                                 'automatic_issues_before_review':list(original['issues']),
+                                 'human_confirmation':record,'pmi_refs':[],'design_tolerances':None})
+        index=manufacturing['features'].index(original)
+        manufacturing['features'][index:index+1]=replacements
     for record,donors,anchor,geometry,roles,ids in compound_pending:
         replaced = {f['id'] for f in donors}
         feature = {'id':anchor['id'], 'type':record['type'], 'status':'human_confirmed',
@@ -302,6 +394,7 @@ def apply_reviews(data, shape, review_path):
                     if relation['feature_id'] in replaced:
                         relation['feature_id'] = feature['id']
     manufacturing['summary']['feature_records'] = len(manufacturing['features'])
+    relink_pmi(data,manufacturing['features'])
     manufacturing['summary']['validated_simple_features'] = sum(f['status']=='validated_simple_geometry' for f in manufacturing['features'])
     manufacturing['summary']['human_confirmed'] = sum(f['status']=='human_confirmed' for f in manufacturing['features'])
     manufacturing['summary']['needs_review'] = sum(f['status'] == 'needs_review' for f in manufacturing['features'])

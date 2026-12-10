@@ -346,6 +346,65 @@ class ExtractionTests(unittest.TestCase):
         self.assertAlmostEqual(feature['geometry']['drill_point_angle_deg'],118)
         self.assertAlmostEqual(feature['geometry']['total_depth_to_tip_mm'],15+height)
 
+    def test_mixed_round_and_chamfer_review_splits_without_losing_remaining_faces(self):
+        import copy,json
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+        from OCP.TopoDS import TopoDS
+        from step_features import apply_reviews,face_fingerprint
+        cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,-1),gp_Dir(0,0,1)),5,22).Shape()
+        cone=BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(15,15,19.5),gp_Dir(0,0,1)),5,5.5,0.5).Shape()
+        self.write(BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(30,30,20).Shape(),BRepAlgoAPI_Fuse(cylinder,cone).Shape()).Shape())
+        data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+        ids={f['id'] for f in data['faces'] if f['surface_type'] in ('Cylinder','Cone')}
+        data['manufacturing']={'features':group_features(data,shape,{'recognize-blends':ids}),
+                               'summary':{},'face_mapping':{'analysis_situs_to_geometry':{i:i for i in ids}}}
+        records=[]; face_map=mapped(shape,TopAbs_FACE)
+        for f in data['faces']:
+            if f['id'] not in ids: continue
+            rec={'decision':'confirmed','confirmed_by':'user','analysis_situs_face_id':f['id'],
+                 'face_fingerprint':face_fingerprint(TopoDS.Face_s(face_map.FindKey(f['id'])))}
+            if f['surface_type']=='Cylinder': rec.update(type='internal_fillet',radius_mm=5)
+            else: rec.update(type='conical_chamfer',reported_cone_included_angle_deg=90)
+            records.append(rec)
+        path=Path(self.temp.name)/'review.json'
+        base={'schema':'cdcy.feature-review.v1','source_sha256':data['source']['sha256']}
+        path.write_text(json.dumps({**base,'confirmations':[r for r in records if r['type']=='internal_fillet']}))
+        partial=copy.deepcopy(data); apply_reviews(partial,shape,path)
+        self.assertEqual(partial['manufacturing']['summary']['needs_review'],1)
+        self.assertEqual({i for f in partial['manufacturing']['features'] for i in f['face_ids']},ids)
+        wrong=copy.deepcopy(records)
+        for r in wrong:
+            if r['type']=='conical_chamfer': r['reported_cone_included_angle_deg']=45
+        path.write_text(json.dumps({**base,'confirmations':wrong}))
+        with self.assertRaisesRegex(ValueError,'included angle'):
+            apply_reviews(copy.deepcopy(data),shape,path)
+        path.write_text(json.dumps({**base,'confirmations':records}))
+        apply_reviews(data,shape,path)
+        features=data['manufacturing']['features']
+        self.assertEqual(len(features),2)
+        self.assertEqual(len({f['id'] for f in features}),2)
+        self.assertEqual(data['manufacturing']['summary']['needs_review'],0)
+        chamfer=next(f for f in features if f['type']=='conical_chamfer')
+        self.assertAlmostEqual(chamfer['geometry']['chamfer_angle_deg'],45)
+        self.assertAlmostEqual(chamfer['geometry']['cone_included_angle_deg'],90)
+        self.assertAlmostEqual(chamfer['geometry']['c_size_mm'],0.5)
+
+    def test_external_round_review_preserves_outer_orientation(self):
+        import json
+        from OCP.TopoDS import TopoDS
+        from step_features import apply_reviews,face_fingerprint
+        self.write(BRepPrimAPI_MakeCylinder(5,20).Shape())
+        data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+        fid=next(f['id'] for f in data['faces'] if f['surface_type']=='Cylinder')
+        data['manufacturing']={'features':group_features(data,shape,{'recognize-blends':{fid}}),
+                               'summary':{},'face_mapping':{'analysis_situs_to_geometry':{fid:fid}}}
+        record={'decision':'confirmed','confirmed_by':'user','type':'external_fillet','radius_mm':5,
+                'analysis_situs_face_id':fid,'face_fingerprint':face_fingerprint(TopoDS.Face_s(mapped(shape,TopAbs_FACE).FindKey(fid)))}
+        path=Path(self.temp.name)/'review.json'; path.write_text(json.dumps({'schema':'cdcy.feature-review.v1',
+                   'source_sha256':data['source']['sha256'],'confirmations':[record]}))
+        apply_reviews(data,shape,path)
+        self.assertEqual(data['manufacturing']['features'][0]['type'],'external_fillet')
+
 
 if __name__ == '__main__':
     unittest.main()
