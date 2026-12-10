@@ -2,7 +2,25 @@
 
 读取 STEP 文件，提取几何与加工特征，输出供 AI 推导加工工艺的结构化 JSON。项目范围为数据提取与输出；工艺推导和刀路生成由下游系统负责。
 
-当前已有 Analysis Situs 候选面识别验证脚本，尚未实现完整加工特征及尺寸 JSON 提取。
+当前支持两项独立提取：OCCT 几何尺寸与语义 PMI，以及 Analysis Situs 候选面识别。两者的面编号尚未建立可靠映射，不能直接按编号合并。
+
+使用现有 Python 环境提取几何与公差：
+
+```powershell
+./.venv/Scripts/python.exe ./code/extract_step.py '你的模型.step'
+```
+
+默认输出 `work/runs/step-extraction/current/geometry.json`，可用 `--output` 指定位置。包括包围盒、体积、面积、面/边/点数据、圆柱直径与轴线、轴向跨度和邻接关系。几何尺寸统一为 mm。依赖版本见 `code/requirements.txt`，当前工作区已有安装，无须新建环境。
+
+PMI 使用 XDE 读取文件中的语义尺寸、公差和基准信息。已验证直径尺寸、上下偏差、平面度数值及其 XDE 目标标签回读。没有读到语义 PMI 时明确输出 `not_found_by_xde` 和空值，不从几何推测形位公差。复杂修饰符、图形 PMI、外部图纸解读和 PMI 到几何面编号映射尚未完成；模型内核容差与加工公差分别记录。
+
+运行验证测试：
+
+```powershell
+./.venv/Scripts/python.exe -m unittest discover -s code -p test_extract_step.py -v
+```
+
+Analysis Situs 候选面识别：
 
 ```powershell
 ./code/analysis_situs_probe.ps1 -InputPath '你的模型.step'
