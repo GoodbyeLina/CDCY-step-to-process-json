@@ -34,7 +34,14 @@ def json_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(path.name+'.tmp')
     staging.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    staging.replace(path)
+    for attempt in range(8):
+        try:
+            staging.replace(path)
+            break
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.02*(attempt+1))  # short-lived Windows viewer/AV sharing locks
 
 
 def inside(path, parent):

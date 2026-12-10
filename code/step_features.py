@@ -81,6 +81,132 @@ def face_fingerprint(face):
     return hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
 
 
+def _open_end(data, shape, wall_ids, center, radius, direction):
+    """Check a complete circular mouth against surrounding planar faces."""
+    edges = mapped(shape, TopAbs_EDGE)
+    faces = mapped(shape, TopAbs_FACE)
+    records = {e['id']: e for e in data['edges']}
+    face_records = {f['id']: f for f in data['faces']}
+    ring = []
+    for eid in {e for i in wall_ids for e in face_records[i]['edge_ids']}:
+        e = records[eid]
+        if (e.get('curve_type') == 'Circle' and close(e['radius_mm'], radius) and
+                norm(sub(e['center_mm'], center)) < 1e-5 and
+                abs(abs(dot(e['axis_direction'], direction))-1) < 1e-8):
+            ring.append(e)
+    if not close(sum(e['length_mm'] for e in ring), 2*math.pi*radius, 1e-5):
+        raise ValueError('Reviewed compound hole mouth is incomplete')
+    adjacent = {i for e in ring for i in e['face_ids'] if i not in wall_ids}
+    if not adjacent:
+        raise ValueError('Reviewed compound hole mouth has no surrounding face')
+    for i in adjacent:
+        f = face_records[i]
+        if f['surface_type'] != 'Plane' or abs(dot(f['geometry']['surface_normal'], direction)) < 1-1e-8:
+            raise ValueError('Reviewed compound hole mouth is not planar')
+        if BRepClass_FaceClassifier(TopoDS.Face_s(faces.FindKey(i)), gp_Pnt(*center), 1e-6).State() != TopAbs_OUT:
+            raise ValueError('Reviewed compound hole mouth is not open')
+
+
+def reviewed_hole(data, shape, ids, kind):
+    """Validate the full geometry behind a user's counterbore or drill-bottom label."""
+    faces = mapped(shape, TopAbs_FACE)
+    records = {f['id']: f for f in data['faces']}
+    cylinders = [i for i in ids if records[i]['surface_type'] == 'Cylinder']
+    planes = [i for i in ids if records[i]['surface_type'] == 'Plane']
+    cones = [i for i in ids if records[i]['surface_type'] == 'Cone']
+    if mapped(shape, TopAbs_SOLID).Extent() != 1 or not cylinders:
+        raise ValueError('Reviewed compound hole requires one solid and cylinder walls')
+    first = records[cylinders[0]]['geometry']
+    p, d = canonical_axis(first['axis_point_mm'], first['axis_direction'])
+    groups = []
+    for i in cylinders:
+        g = records[i]['geometry']
+        q, direction = canonical_axis(g['axis_point_mm'], g['axis_direction'])
+        if norm(sub(p,q)) > 1e-5 or norm(sub(d,direction)) > 1e-8 or faces.FindKey(i).Orientation().name != 'TopAbs_REVERSED':
+            raise ValueError('Reviewed cylinder walls are not coaxial inner surfaces')
+        group = next((a for a in groups if close(a['radius'], g['radius_mm'])), None)
+        if group is None:
+            group = {'radius':g['radius_mm'], 'ids':[], 'ts':[]}; groups.append(group)
+        group['ids'].append(i)
+        group['ts'].extend(dot(point,d) for point in g['axial_endpoints_mm'])
+    for group in groups:
+        group['lo'], group['hi'] = min(group['ts']), max(group['ts'])
+        group['length'] = group['hi']-group['lo']
+        expected = 2*math.pi*group['radius']*group['length']
+        if group['length'] <= 1e-5 or not close(sum(records[i]['area_mm2'] for i in group['ids']), expected, max(1e-5,expected*1e-7)):
+            raise ValueError('Reviewed cylinder walls do not form a complete circular segment')
+    point = lambda t: [p[j]+t*d[j] for j in range(3)]
+    geo = {'axis_point_mm':p, 'axis_direction':d}
+    if kind == 'counterbore':
+        if len(groups) != 2 or len(planes) != 1 or cones or len(ids) != len(cylinders)+1:
+            raise ValueError('Counterbore requires two cylinder diameters and one annular shoulder')
+        small, large = sorted(groups, key=lambda g:g['radius'])
+        shoulder = planes[0]
+        f = records[shoulder]
+        t = dot(f['geometry']['point_mm'],d)
+        if abs(dot(f['geometry']['surface_normal'],d)) < 1-1e-8:
+            raise ValueError('Counterbore shoulder is not perpendicular to its axis')
+        expected = math.pi*(large['radius']**2-small['radius']**2)
+        if not close(f['area_mm2'],expected,1e-5) or norm(sub(f['centroid_mm'],point(t))) > 1e-5:
+            raise ValueError('Counterbore shoulder is not the matching full annulus')
+        if set(f['adjacent_face_ids']) != set(cylinders):
+            raise ValueError('Counterbore shoulder is not bounded by exactly the supplied walls')
+        if not close(max(small['lo'],large['lo']),min(small['hi'],large['hi'])) or not close(max(small['lo'],large['lo']),t):
+            raise ValueError('Counterbore cylinder segments do not meet at the shoulder')
+        mouths = []
+        for group in (small,large):
+            other = max((group['lo'],group['hi']), key=lambda value:abs(value-t))
+            _open_end(data,shape,group['ids'],point(other),group['radius'],d)
+            mouths.append(point(other))
+        geo.update(pilot_diameter_mm=2*small['radius'], counterbore_diameter_mm=2*large['radius'],
+                   counterbore_depth_mm=large['length'], pilot_segment_length_mm=small['length'],
+                   total_depth_mm=small['length']+large['length'], shoulder_center_mm=point(t),
+                   pilot_exit_center_mm=mouths[0], counterbore_entry_center_mm=mouths[1])
+        roles = {'pilot_wall':small['ids'], 'counterbore_wall':large['ids'], 'shoulder':[shoulder]}
+    elif kind == 'drill_point_blind_hole':
+        if len(groups) != 1 or not cones or planes or len(ids) != len(cylinders)+len(cones):
+            raise ValueError('Drill-bottom hole requires one diameter and cone bottom faces')
+        group = groups[0]
+        apex, angle = None, None
+        for i in cones:
+            surface = BRepAdaptor_Surface(TopoDS.Face_s(faces.FindKey(i))).Cone()
+            q, direction = canonical_axis(xyz(surface.Location()),xyz(surface.Axis().Direction()))
+            tip, semi = xyz(surface.Apex()), abs(surface.SemiAngle())
+            if norm(sub(p,q)) > 1e-5 or norm(sub(d,direction)) > 1e-8 or not 0 < semi < math.pi/2:
+                raise ValueError('Cone bottom is not coaxial with the hole')
+            if apex is not None and (norm(sub(apex,tip)) > 1e-5 or not close(angle,semi)):
+                raise ValueError('Cone bottom patches disagree')
+            if set(records[i]['adjacent_face_ids']) - set(ids):
+                raise ValueError('Cone bottom intersects other geometry')
+            apex, angle = tip, semi
+        tip_t = dot(apex,d)
+        if group['lo'] <= tip_t <= group['hi']:
+            raise ValueError('Drill tip lies inside the cylinder span')
+        joint = min((group['lo'],group['hi']),key=lambda t:abs(t-tip_t))
+        mouth = max((group['lo'],group['hi']),key=lambda t:abs(t-tip_t))
+        tip_height = abs(tip_t-joint)
+        if not close(tip_height,group['radius']/math.tan(angle)):
+            raise ValueError('Drill tip height does not match radius and angle')
+        expected = math.pi*group['radius']*math.hypot(group['radius'],tip_height)
+        if not close(sum(records[i]['area_mm2'] for i in cones),expected,max(1e-5,expected*1e-7)):
+            raise ValueError('Cone bottom is incomplete')
+        _open_end(data,shape,cylinders,point(mouth),group['radius'],d)
+        probe = [apex[j]+(1 if tip_t>joint else -1)*1e-4*d[j] for j in range(3)]
+        if BRepClass3d_SolidClassifier(shape,gp_Pnt(*probe),1e-7).State() != TopAbs_IN:
+            raise ValueError('Drill-bottom hole is not closed beyond the tip')
+        # Require a real shared cylinder/cone junction, not merely matching axes.
+        if not any(set(records[i]['adjacent_face_ids']) & set(cones) for i in cylinders):
+            raise ValueError('Cone bottom is disconnected from cylinder walls')
+        geo.update(diameter_mm=2*group['radius'], cylindrical_depth_mm=group['length'],
+                   drill_point_angle_deg=2*angle*180/math.pi, drill_point_height_mm=tip_height,
+                   total_depth_to_tip_mm=group['length']+tip_height,
+                   entry_center_mm=point(mouth), cylinder_bottom_center_mm=point(joint), tip_mm=apex)
+        roles = {'cylindrical_wall':cylinders, 'drill_point_bottom':cones}
+    else:
+        raise ValueError('Unsupported compound hole review')
+    return geo, roles
+
+
 def apply_reviews(data, shape, review_path):
     """Apply explicit human confirmations only to the bound, unchanged source face."""
     path = Path(review_path)
@@ -96,8 +222,34 @@ def apply_reviews(data, shape, review_path):
     faces = mapped(shape, TopAbs_FACE)
     seen = set()
     pending = []
+    compound_pending = []
     for record in raw['confirmations']:
-        if record.get('decision') != 'confirmed' or record.get('type') != 'internal_fillet' or record.get('confirmed_by') != 'user':
+        if record.get('decision') != 'confirmed' or record.get('confirmed_by') != 'user':
+            raise ValueError('Unsupported or unattributed review decision')
+        if record.get('type') in ('counterbore', 'drill_point_blind_hole'):
+            asi_ids = record['analysis_situs_face_ids']
+            if not asi_ids or len(set(asi_ids)) != len(asi_ids):
+                raise ValueError('Compound review has missing or duplicate face IDs')
+            ids = []
+            for asi_id in asi_ids:
+                fid = mapping.get(asi_id)
+                if fid is None or fid in seen:
+                    raise ValueError('Compound review face is unmapped or confirmed more than once')
+                if face_fingerprint(TopoDS.Face_s(faces.FindKey(fid))) != record['face_fingerprints'][str(asi_id)]:
+                    raise ValueError('Reviewed face geometry changed; confirmation must be renewed')
+                ids.append(fid); seen.add(fid)
+            donors = [f for f in manufacturing['features'] if set(f['face_ids']) & set(ids)]
+            if (not donors or any(set(f['face_ids'])-set(ids) or f['status']=='human_confirmed' for f in donors)
+                    or {i for f in donors for i in f['face_ids']} != set(ids)):
+                raise ValueError('Compound review must cover complete existing candidate/segment records')
+            geometry, roles = reviewed_hole(data,shape,sorted(ids),record['type'])
+            anchor_ids = roles.get('shoulder',roles.get('drill_point_bottom'))
+            anchors = [f for f in donors if set(f['face_ids']) == set(anchor_ids)]
+            if len(anchors) != 1:
+                raise ValueError('Compound review has no unique shoulder/bottom candidate')
+            compound_pending.append((record,donors,anchors[0],geometry,roles,sorted(ids)))
+            continue
+        if record.get('type') != 'internal_fillet':
             raise ValueError('Unsupported or unattributed review decision')
         asi_id = record['analysis_situs_face_id']
         fid = mapping.get(asi_id)
@@ -128,7 +280,30 @@ def apply_reviews(data, shape, review_path):
                                    axis_point_mm=geom['axis_point_mm'], axis_direction=geom['axis_direction'],
                                    axial_endpoints_mm=geom['axial_endpoints_mm'])
         feature['human_confirmation'] = record
-    manufacturing['summary']['human_confirmed'] = len(pending)
+    for record,donors,anchor,geometry,roles,ids in compound_pending:
+        replaced = {f['id'] for f in donors}
+        feature = {'id':anchor['id'], 'type':record['type'], 'status':'human_confirmed',
+                   'face_ids':ids, 'support_face_ids':[], 'component_roles':roles,
+                   'geometry':geometry, 'source_command':'human_review_with_geometric_validation',
+                   'supersedes_feature_ids':sorted(replaced), 'issues':[],
+                   'automatic_issues_before_review':sorted({i for f in donors for i in f['issues']}),
+                   'human_confirmation':record,
+                   'confirmation_scope':'User confirms structure type; grouping and dimensions are computed and checked.',
+                   'pmi_refs':[], 'design_tolerances':None}
+        for key in ('pmi_refs','design_tolerances'):
+            values = [v for f in donors for v in (f.get(key) or [])]
+            unique = {json.dumps(v,sort_keys=True):v for v in values}
+            feature[key] = list(unique.values()) or ([] if key=='pmi_refs' else None)
+        manufacturing['features'] = [feature if f['id']==anchor['id'] else f
+                                      for f in manufacturing['features'] if f['id']==anchor['id'] or f['id'] not in replaced]
+        for kind in ('dimensions','geometric_tolerances','datums'):
+            for item in data['pmi'][kind]:
+                for relation in item.get('feature_links',[]):
+                    if relation['feature_id'] in replaced:
+                        relation['feature_id'] = feature['id']
+    manufacturing['summary']['feature_records'] = len(manufacturing['features'])
+    manufacturing['summary']['validated_simple_features'] = sum(f['status']=='validated_simple_geometry' for f in manufacturing['features'])
+    manufacturing['summary']['human_confirmed'] = sum(f['status']=='human_confirmed' for f in manufacturing['features'])
     manufacturing['summary']['needs_review'] = sum(f['status'] == 'needs_review' for f in manufacturing['features'])
     manufacturing['review_application'] = {'review_file': path.name,
                                          'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

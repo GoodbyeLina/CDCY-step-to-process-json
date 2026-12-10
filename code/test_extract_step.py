@@ -283,6 +283,69 @@ class ExtractionTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
                 apply_reviews(copy.deepcopy(original), shape, path)
 
+    def confirm_compound(self, kind):
+        import json
+        from OCP.TopoDS import TopoDS
+        from step_features import apply_reviews, face_fingerprint
+        data = extract(self.path)
+        _,shape = read_pmi(self.path,with_shape=True)
+        cylinders = {f['id'] for f in data['faces'] if f['surface_type']=='Cylinder'}
+        if kind == 'counterbore':
+            bottom = {f['id'] for f in data['faces'] if f['surface_type']=='Plane' and
+                      len(set(f['adjacent_face_ids']) & cylinders) >= 2}
+        else:
+            bottom = {f['id'] for f in data['faces'] if f['surface_type']=='Cone'}
+        features = group_features(data,shape,{'recognize-holes':cylinders,'recognize-cavities':bottom})
+        data['manufacturing'] = {'features':features, 'summary':{},
+                                'face_mapping':{'analysis_situs_to_geometry':{i:i for i in cylinders|bottom}}}
+        face_map=mapped(shape,TopAbs_FACE)
+        record={'decision':'confirmed','confirmed_by':'user','type':kind,
+                'analysis_situs_face_ids':sorted(cylinders|bottom),
+                'face_fingerprints':{str(i):face_fingerprint(TopoDS.Face_s(face_map.FindKey(i))) for i in cylinders|bottom}}
+        review={'schema':'cdcy.feature-review.v1','source_sha256':data['source']['sha256'],'confirmations':[record]}
+        path=Path(self.temp.name)/'review.json'; path.write_text(json.dumps(review))
+        incomplete=json.loads(json.dumps(review))
+        incomplete['confirmations'][0]['analysis_situs_face_ids'].pop()
+        path.write_text(json.dumps(incomplete))
+        with self.assertRaises(ValueError):
+            apply_reviews(data,shape,path)
+        path.write_text(json.dumps(review))
+        apply_reviews(data,shape,path)
+        self.assertEqual(len(data['manufacturing']['features']),1)
+        feature=data['manufacturing']['features'][0]
+        self.assertEqual(feature['status'],'human_confirmed')
+        self.assertEqual(data['manufacturing']['summary']['needs_review'],0)
+        self.assertEqual(data['manufacturing']['summary']['validated_simple_features'],0)
+        self.assertEqual(set(feature['face_ids']),cylinders|bottom)
+        self.assertIsNone(feature['design_tolerances'])
+        return feature
+
+    def test_counterbore_confirmation_merges_wall_and_shoulder_records(self):
+        block=BRepPrimAPI_MakeBox(30,30,20).Shape()
+        for radius,z,height in ((3,-1,22),(5,12,10)):
+            cutter=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,z),gp_Dir(0,0,1)),radius,height).Shape()
+            block=BRepAlgoAPI_Cut(block,cutter).Shape()
+        self.write(block)
+        feature=self.confirm_compound('counterbore')
+        self.assertAlmostEqual(feature['geometry']['counterbore_diameter_mm'],10)
+        self.assertAlmostEqual(feature['geometry']['pilot_diameter_mm'],6)
+        self.assertAlmostEqual(feature['geometry']['counterbore_depth_mm'],8)
+        self.assertAlmostEqual(feature['geometry']['total_depth_mm'],20)
+        self.assertEqual(len(feature['supersedes_feature_ids']),3)
+
+    def test_drill_bottom_confirmation_keeps_cylinder_and_tip_depth_separate(self):
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+        radius=2.5; height=radius/math.tan(math.radians(59))
+        cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,15),gp_Dir(0,0,1)),radius,16).Shape()
+        cone=BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(15,15,15-height),gp_Dir(0,0,1)),0,radius,height).Shape()
+        cutter=BRepAlgoAPI_Fuse(cylinder,cone).Shape()
+        self.write(BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(30,30,30).Shape(),cutter).Shape())
+        feature=self.confirm_compound('drill_point_blind_hole')
+        self.assertAlmostEqual(feature['geometry']['diameter_mm'],5)
+        self.assertAlmostEqual(feature['geometry']['cylindrical_depth_mm'],15)
+        self.assertAlmostEqual(feature['geometry']['drill_point_angle_deg'],118)
+        self.assertAlmostEqual(feature['geometry']['total_depth_to_tip_mm'],15+height)
+
 
 if __name__ == '__main__':
     unittest.main()

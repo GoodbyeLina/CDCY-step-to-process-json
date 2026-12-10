@@ -24,6 +24,7 @@ TYPES = {
     'shaft_candidate': '轴候选', 'through_obround_slot': '长圆通槽',
     'flat_bottom_obround_pocket': '平底长圆型腔', 'cavity_candidate_group': '槽腔候选面组',
     'blend_candidate_group': '圆角候选面组', 'internal_fillet': '内圆角',
+    'counterbore': '平底沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
 }
 STATES = {'needs_review': '待核对', 'validated_simple_geometry': '自动几何验证通过', 'human_confirmed': '已人工确认'}
 SURFACES = {'Cylinder': '圆柱面', 'Plane': '平面', 'Cone': '圆锥面', 'Sphere': '球面',
@@ -70,7 +71,10 @@ def select(rows, count):
 def measurements(feature, faces):
     g = feature['geometry']
     names = {'diameter_mm': '直径', 'radius_mm': '半径', 'width_mm': '宽',
-             'overall_length_mm': '总长', 'depth_mm': '深度', 'axial_span_mm': '轴向跨度'}
+             'overall_length_mm': '总长', 'depth_mm': '深度', 'axial_span_mm': '轴向跨度',
+             'pilot_diameter_mm':'小孔直径', 'counterbore_diameter_mm':'沉孔直径',
+             'counterbore_depth_mm':'沉孔深', 'total_depth_mm':'总轴向长度',
+             'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
     if not parts:
         info = []
@@ -86,7 +90,7 @@ def measurements(feature, faces):
     return '；'.join(parts) or '见原 JSON'
 
 
-def generate(batch_dir, count=10, issue_output=None, selection_output=None):
+def generate(batch_dir, count=10, issue_output=None, selection_output=None, preserve_selection=False):
     batch_dir = Path(batch_dir).resolve()
     manifest = read(batch_dir/'batch-summary.json')
     input_root = Path(manifest['input_root'])
@@ -111,6 +115,16 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None):
                      'source': source, 'pending': pending,
                      'missing': missing, 'reverse': reverse})
     selected, eligible = select(rows, count)
+    selection_output = Path(selection_output or batch_dir/'人工核对清单.md')
+    retained = False
+    if preserve_selection and selection_output.is_file():
+        import re
+        names=re.findall(r'^## \d+\. (.+)$',selection_output.read_text(encoding='utf-8'),flags=re.MULTILINE)
+        by_name={r['relative']:r for r in rows}
+        if not names or any(name not in by_name for name in names):
+            raise ValueError('Cannot restore the existing review selection')
+        selected=[by_name[name] for name in names]
+        retained=True
     lookup = ['# issues 中文查找表', '',
               f'统计来源：当前批次 {len(rows)} 个处理成功的模型。次数按待核对特征记录统计，同一条记录可能有多个 issue。', '',
               '**这些 issue 表示自动验证未通过或规则覆盖不足，不等于模型一定损坏。** 公差缺失不属于这些几何 issue。', '',
@@ -123,7 +137,7 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None):
                '数量对照：候选面数不是特征数。多个面可能组成一个孔/槽，同一个面也可能被多个候选组重复使用。', '',
                '其他核对字段：`unmapped_candidate_face_count`＝候选面尚未与几何对应；`ungrouped_candidate_face_count`＝候选面尚未组成特征；`unlinked_pmi_count`＝源标注尚未关联到特征。', '']
     lines = ['# 十个模型人工核对清单', '',
-             f'符合“待核对候选面去重后 1～9 个”的模型共 {eligible} 个，本次选出 {len(selected)} 个，合计 {sum(len(r["pending"]) for r in selected)} 个不同候选面（按模型分别计数）。', '',
+             (f'保留首轮选定的 {len(selected)} 个模型，更新其确认进度，不替换已确认的模型。目前共 {sum(len(r["pending"]) for r in selected)} 个待核对候选面。' if retained else f'符合“待核对候选面去重后 1～9 个”的模型共 {eligible} 个，本次选出 {len(selected)} 个，合计 {sum(len(r["pending"]) for r in selected)} 个不同候选面（按模型分别计数）。'), '',
              '优先少面数，并在数量足够时排除名称中标明的镜像副本，减少重复核对。', '',
              '**本清单中的面编号均为 Analysis Situs 编号。** 已将几何提取器编号反查为 Analysis Situs 编号；不会直接混用两边的编号。', '',
              '请打开清单链接的原始 STEP 后按面编号核对；若先修复、合并面或编辑模型，编号可能变化，应重新提取后再确认。', '',
@@ -148,14 +162,15 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None):
             asi = [reverse[i] for i in f['face_ids'] if i in reverse]
             support = [reverse[i] for i in f['support_face_ids'] if i in reverse]
             issues = '；'.join(ISSUES.get(code, (code, ''))[0] for code in f['issues']) or '无'
-            lines.append(f'| {f["id"]} | {TYPES.get(f["type"], f["type"])} | {STATES.get(f["status"], f["status"])} | {ids_text(asi)} | {ids_text(support)} | {measurements(f, faces)} | {issues} | 待你填写 |')
+            conclusion='已保存你的确认' if f['status']=='human_confirmed' else '可继续整体核对'
+            lines.append(f'| {f["id"]} | {TYPES.get(f["type"], f["type"])} | {STATES.get(f["status"], f["status"])} | {ids_text(asi)} | {ids_text(support)} | {measurements(f, faces)} | {issues} | {conclusion} |')
         exterior = [reverse[i] for i in faces.keys()-covered if i in reverse]
         lines += ['', f'未纳入上述特征记录的面：{ids_text(exterior)}。其中可能有正常外形/基面，**不能据此直接判定漏识别**；请对照模型补充实际遗漏结构。', '',
                   '反馈可直接发在聊天中，例如：', '',
                   f'> 模型：{row["relative"]}', '>',
                   '> Fxxxx（面……）：确认为……；组成面……；尺寸沿用程序值 / 应为……。', '>',
                   '> 漏识别结构：无 / 面……属于……。', '']
-    lines += ['---', '', '这是核对工作表，不是程序可自动执行的人工确认 JSON。直接修改本表不会改变识别结果；你反馈结论后再写入有源文件绑定和几何校验的确认记录。当前自动导入确认仅支持单面内圆角，其他类型需对应扩展，不能直接改类型字段冒充已确认。', '']
+    lines += ['---', '', '这是核对工作表，不是程序可自动执行的人工确认 JSON。直接修改本表不会改变识别结果；你反馈结论后再写入有源文件绑定和几何校验的确认记录。目前已支持内圆角、完整平底沉孔和钻尖锥底盲孔的确认导入；其他类型仍需对应验证，不能只改类型字段冒充已确认。', '']
     issue_output = Path(issue_output or ROOT/'docs/issues中文查找表.md')
     selection_output = Path(selection_output or batch_dir/'人工核对清单.md')
     for path, content in ((issue_output, lookup), (selection_output, lines)):
@@ -170,10 +185,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch-dir', type=Path, default=ROOT/'data/output/batch')
     parser.add_argument('--count', type=int, default=10)
+    parser.add_argument('--preserve-selection', action='store_true', help='Update progress for the models already listed instead of selecting replacements')
     args = parser.parse_args()
     if args.count <= 0:
         parser.error('--count must be positive')
-    selected, eligible = generate(args.batch_dir, args.count)
+    selected, eligible = generate(args.batch_dir, args.count,preserve_selection=args.preserve_selection)
     print(f'Eligible: {eligible}; selected: {len(selected)}')
     for index, row in enumerate(selected, 1):
         print(f'{index}. {row["relative"]}: {ids_text(row["pending"])}')

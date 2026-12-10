@@ -142,6 +142,22 @@ class BatchTests(unittest.TestCase):
             run_stage([sys.executable, '-c', 'import time; time.sleep(10)'],
                       self.inputs, Path(self.temp.name)/'timeout.log', 0.1)
 
+    def test_atomic_write_retries_a_transient_windows_sharing_lock(self):
+        from unittest.mock import patch
+        from batch_step import json_write
+        target=Path(self.temp.name)/'summary.json'
+        original=Path.replace
+        calls=[]
+        def replace(path,destination):
+            calls.append(1)
+            if len(calls)==1:
+                raise PermissionError('temporary reader lock')
+            return original(path,destination)
+        with patch.object(Path,'replace',replace), patch('batch_step.time.sleep'):
+            json_write(target,{'complete':True})
+        self.assertEqual(len(calls),2)
+        self.assertEqual(json_read(target),{'complete':True})
+
     @unittest.skipUnless(os.name == 'nt' and os.environ.get('CDCY_TEST_ASITUS') == '1',
                          'Set CDCY_TEST_ASITUS=1 for installed Windows Analysis Situs integration')
     def test_powershell_51_and_7_real_pipeline(self):
