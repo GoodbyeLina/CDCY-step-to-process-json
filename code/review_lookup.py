@@ -26,6 +26,7 @@ TYPES = {
     'blend_candidate_group': '圆角候选面组', 'internal_fillet': '内圆角',
     'counterbore': '平底沉孔', 'open_counterbore': '侧向开口沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
     'external_fillet': '外圆角', 'conical_chamfer': '圆弧边圆锥倒角',
+    'external_cylindrical_flange': '凸缘外圆柱面',
 }
 STATES = {'needs_review': '待核对', 'validated_simple_geometry': '自动几何验证通过', 'human_confirmed': '已人工确认'}
 SURFACES = {'Cylinder': '圆柱面', 'Plane': '平面', 'Cone': '圆锥面', 'Sphere': '球面',
@@ -78,6 +79,10 @@ def measurements(feature, faces):
              'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深',
              'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
+    if feature['type']=='external_cylindrical_flange':
+        parts.append('圆柱面轴向跨度不等于凸缘总厚度；总厚度未确定')
+        if g.get('slot_present') is True:
+            parts.append('用户确认该端存在槽')
     if g.get('wall_condition')=='side_open':
         parts.append('大孔侧壁向侧面开口，非完整圆周')
     if g.get('wall_condition')=='locally_interrupted_by_milled_surface':

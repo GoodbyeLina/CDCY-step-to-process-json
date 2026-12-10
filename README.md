@@ -79,6 +79,8 @@ Analysis Situs 候选面识别：
 
 侧向开口沉孔使用 `open_counterbore` 确认，将完整小孔壁与不完整的大孔圆弧壁合并。共享台阶面作为上下文绑定指纹，验证共轴、台阶位置、小孔完整性、两端圆弧及名义大孔空间无材料阻挡；输出大小孔尺寸、轴向深度及 `wall_condition=side_open`。共享台阶不作为整面归属于单个沉孔，不据此将共享面的 PMI 自动附加到每个孔。
 
+凸缘外圆柱面使用 `external_cylindrical_flange` 确认，完整覆盖一个待核对轴候选组，检查外圆朝向、同轴等半径、连通关系和报告外径。支持被槽切开的外圆壁；上/下端及带槽说明来自用户，尺寸由几何计算。`axial_span_mm` 仅为圆柱面轴向范围，`flange_total_thickness_mm`、`depth_mm` 保留空值，不将其解释为包含槽、倒角的凸缘总厚度或钻孔深度。
+
 已在首轮 10 个模型清单中开始核对后，可用 `./.venv/Scripts/python.exe ./code/review_lookup.py --preserve-selection` 更新原名单的确认进度，避免把已完成的模型替换成新模型。
 
 本工作区采用固定目录，优先更新已有文件，避免每次编程或运行产生一套新文件。开发时遵守 [AGENTS.md](AGENTS.md)。

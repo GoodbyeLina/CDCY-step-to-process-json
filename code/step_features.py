@@ -232,6 +232,51 @@ def reviewed_interrupted_hole(data, shape, ids, context_ids):
             'depth_note':'Axial envelope is not a uniform full-wall depth or a recommended drilling travel.'}
 
 
+def reviewed_external_flange(data, shape, ids, record):
+    """Measure user-identified flange walls without inferring total thickness."""
+    records = {f['id']: f for f in data['faces']}
+    if mapped(shape,TopAbs_SOLID).Extent() != 1 or not ids:
+        raise ValueError('Flange confirmation requires one solid and external walls')
+    if any(records[i]['surface_type'] != 'Cylinder' or
+           records[i]['orientation'] != 'TopAbs_FORWARD' for i in ids):
+        raise ValueError('Flange confirmation requires outer cylinder walls')
+    first = records[ids[0]]['geometry']
+    radius = first['radius_mm']
+    p,d = canonical_axis(first['axis_point_mm'],first['axis_direction'])
+    ts = []
+    for i in ids:
+        g = records[i]['geometry']
+        q,e = canonical_axis(g['axis_point_mm'],g['axis_direction'])
+        if norm(sub(p,q)) > 1e-5 or norm(sub(d,e)) > 1e-8 or not close(radius,g['radius_mm']):
+            raise ValueError('Flange walls must be coaxial with equal radii')
+        ts.extend(dot(v,d) for v in g['axial_endpoints_mm'])
+    if len(components(ids,{i:set(records[i]['adjacent_face_ids']) for i in ids})) != 1:
+        raise ValueError('Flange wall group is disconnected')
+    diameter = record.get('diameter_mm')
+    if isinstance(diameter,bool) or not isinstance(diameter,(int,float)) or not math.isfinite(diameter) or not close(diameter,2*radius):
+        raise ValueError('Confirmed flange diameter disagrees with geometry')
+    if record.get('flange_position') not in ('upper','lower'):
+        raise ValueError('Flange position must be explicitly reported')
+    lo,hi = min(ts),max(ts)
+    area = sum(records[i]['area_mm2'] for i in ids)
+    full = 2*math.pi*radius*(hi-lo)
+    if hi-lo <= 1e-5 or area <= 0 or area > full+1e-5:
+        raise ValueError('Flange walls have invalid area or axial range')
+    slot = record.get('slot_present')
+    if slot is not None and not isinstance(slot,bool):
+        raise ValueError('Reported slot presence must be boolean')
+    return {'radius_mm':radius,'diameter_mm':2*radius,'axis_point_mm':p,'axis_direction':d,
+            'axial_endpoints_mm':[[p[j]+t*d[j] for j in range(3)] for t in (lo,hi)],
+            'axial_span_mm':hi-lo,'flange_total_thickness_mm':None,'depth_mm':None,
+            'flange_position':record['flange_position'],
+            'position_source':'user_report; upper/lower are user viewing labels',
+            'slot_present':slot,'slot_presence_source':'user_report' if slot is not None else None,
+            'remaining_wall_area_mm2':area,'full_cylinder_envelope_area_mm2':full,
+            'wall_condition':'complete_cylindrical_band' if close(area,full) else 'partial_or_intersected',
+            'dimensions_source':'computed_from_geometry',
+            'dimension_note':'Axial span covers cylinder walls only; total flange thickness including chamfers and slots is unspecified.'}
+
+
 def reviewed_open_counterbore(data, shape, ids, context_ids):
     """Check a partial large bore joined to a complete pilot at a shared floor."""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
@@ -432,7 +477,7 @@ def apply_reviews(data, shape, review_path):
     for record in raw['confirmations']:
         if record.get('decision') != 'confirmed' or record.get('confirmed_by') != 'user':
             raise ValueError('Unsupported or unattributed review decision')
-        if record.get('type') in ('counterbore', 'drill_point_blind_hole','interrupted_through_hole','open_counterbore'):
+        if record.get('type') in ('counterbore', 'drill_point_blind_hole','interrupted_through_hole','open_counterbore','external_cylindrical_flange'):
             asi_ids = record['analysis_situs_face_ids']
             if not asi_ids or len(set(asi_ids)) != len(asi_ids):
                 raise ValueError('Compound review has missing or duplicate face IDs')
@@ -448,7 +493,13 @@ def apply_reviews(data, shape, review_path):
             if (not donors or any(set(f['face_ids'])-set(ids) or f['status']=='human_confirmed' for f in donors)
                     or {i for f in donors for i in f['face_ids']} != set(ids)):
                 raise ValueError('Compound review must cover complete existing candidate/segment records')
-            if record['type'] in ('interrupted_through_hole','open_counterbore'):
+            if record['type']=='external_cylindrical_flange':
+                if len(donors)!=1 or donors[0]['type']!='shaft_candidate' or donors[0]['status']!='needs_review':
+                    raise ValueError('Flange confirmation must cover one unresolved shaft candidate')
+                geometry=reviewed_external_flange(data,shape,sorted(ids),record)
+                roles={'external_cylindrical_wall':sorted(ids)}
+                anchor_ids=ids
+            elif record['type'] in ('interrupted_through_hole','open_counterbore'):
                 contexts=[]
                 for asi in record['analysis_situs_context_face_ids']:
                     context=mapping.get(asi)

@@ -405,6 +405,61 @@ class ExtractionTests(unittest.TestCase):
         apply_reviews(data,shape,path)
         self.assertEqual(data['manufacturing']['features'][0]['type'],'external_fillet')
 
+    def test_external_flange_confirmation_preserves_span_and_unknown_thickness(self):
+        import copy
+        import json
+        from OCP.TopoDS import TopoDS
+        from step_features import apply_reviews, face_fingerprint
+        for slotted in (False,True):
+            with self.subTest(slotted=slotted):
+                solid=BRepPrimAPI_MakeCylinder(11.5,7.5).Shape()
+                if slotted:
+                    slot=BRepPrimAPI_MakeBox(gp_Pnt(-12,-3,5.5),24,6,3).Shape()
+                    solid=BRepAlgoAPI_Cut(solid,slot).Shape()
+                self.write(solid)
+                data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+                ids=[f['id'] for f in data['faces'] if f['surface_type']=='Cylinder']
+                data['manufacturing']={'features':[{'id':'F0001','type':'shaft_candidate',
+                    'status':'needs_review','face_ids':ids,'support_face_ids':[],
+                    'issues':['end_condition_unresolved'],'pmi_refs':[],'design_tolerances':None}],
+                    'summary':{},'face_mapping':{'analysis_situs_to_geometry':{i:i for i in ids}}}
+                face_map=mapped(shape,TopAbs_FACE)
+                record={'decision':'confirmed','confirmed_by':'user','type':'external_cylindrical_flange',
+                    'diameter_mm':23,'flange_position':'upper' if slotted else 'lower',
+                    'slot_present':True if slotted else None,'analysis_situs_face_ids':ids,
+                    'face_fingerprints':{str(i):face_fingerprint(TopoDS.Face_s(face_map.FindKey(i))) for i in ids}}
+                review={'schema':'cdcy.feature-review.v1','source_sha256':data['source']['sha256'],'confirmations':[record]}
+                path=Path(self.temp.name)/'review.json'
+                bad=copy.deepcopy(review); bad['confirmations'][0]['diameter_mm']=11.5
+                path.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError,'diameter disagrees'):
+                    apply_reviews(copy.deepcopy(data),shape,path)
+                bad=copy.deepcopy(review); bad['confirmations'][0]['analysis_situs_face_ids']=[]
+                path.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError,'missing or duplicate'):
+                    apply_reviews(copy.deepcopy(data),shape,path)
+                path.write_text(json.dumps(review)); apply_reviews(data,shape,path)
+                feature=data['manufacturing']['features'][0]; g=feature['geometry']
+                self.assertEqual(feature['type'],'external_cylindrical_flange')
+                self.assertEqual(feature['status'],'human_confirmed')
+                self.assertAlmostEqual(g['diameter_mm'],23)
+                self.assertAlmostEqual(g['axial_span_mm'],7.5)
+                self.assertIsNone(g['flange_total_thickness_mm'])
+                self.assertIsNone(g['depth_mm'])
+                self.assertIsNone(feature['design_tolerances'])
+                self.assertEqual(g['wall_condition'],'partial_or_intersected' if slotted else 'complete_cylindrical_band')
+                self.assertEqual(data['manufacturing']['summary']['needs_review'],0)
+
+    def test_external_flange_rejects_inner_hole_wall(self):
+        from step_features import reviewed_external_flange
+        solid=BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(30,30,10).Shape(),
+            BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,-1),gp_Dir(0,0,1)),5,12).Shape()).Shape()
+        self.write(solid)
+        data=extract(self.path); _,shape=read_pmi(self.path,with_shape=True)
+        ids=[f['id'] for f in data['faces'] if f['surface_type']=='Cylinder']
+        with self.assertRaisesRegex(ValueError,'outer cylinder'):
+            reviewed_external_flange(data,shape,ids,{'diameter_mm':10,'flange_position':'lower'})
+
     def test_open_counterbore_review_merges_pilot_and_partial_wall(self):
         import copy
         import json
