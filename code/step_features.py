@@ -73,6 +73,67 @@ def signature(face):
     return kind + ':' + face.Orientation().name, values
 
 
+def face_fingerprint(face):
+    kind, values = signature(face)
+    if values is None:
+        raise ValueError('Review fingerprints currently require analytic faces')
+    payload = [kind, [round(value, 7) for value in values]]
+    return hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+
+
+def apply_reviews(data, shape, review_path):
+    """Apply explicit human confirmations only to the bound, unchanged source face."""
+    path = Path(review_path)
+    raw = json.loads(path.read_text(encoding='utf-8-sig'))
+    if raw.get('schema') != 'cdcy.feature-review.v1':
+        raise ValueError('Unsupported review schema')
+    if raw.get('source_sha256', '').lower() != data['source']['sha256'].lower():
+        raise ValueError('Review is stale or belongs to another STEP')
+    manufacturing = data.get('manufacturing')
+    if manufacturing is None:
+        raise ValueError('Human feature review requires Analysis Situs feature association')
+    mapping = manufacturing['face_mapping']['analysis_situs_to_geometry']
+    faces = mapped(shape, TopAbs_FACE)
+    seen = set()
+    pending = []
+    for record in raw['confirmations']:
+        if record.get('decision') != 'confirmed' or record.get('type') != 'internal_fillet' or record.get('confirmed_by') != 'user':
+            raise ValueError('Unsupported or unattributed review decision')
+        asi_id = record['analysis_situs_face_id']
+        fid = mapping.get(asi_id)
+        if fid is None or fid in seen:
+            raise ValueError('Review face is unmapped or confirmed more than once')
+        seen.add(fid)
+        face = TopoDS.Face_s(faces.FindKey(fid))
+        if face_fingerprint(face) != record['face_fingerprint']:
+            raise ValueError('Reviewed face geometry changed; confirmation must be renewed')
+        geom = data['faces'][fid-1]['geometry']
+        radius = record['radius_mm']
+        if (isinstance(radius, bool) or not isinstance(radius, (float, int)) or
+                not math.isfinite(radius) or radius <= 0 or not close(radius, geom.get('radius_mm', -1))):
+            raise ValueError('Confirmed radius disagrees with measured geometry')
+        if data['faces'][fid-1]['surface_type'] != 'Cylinder' or face.Orientation().name != 'TopAbs_REVERSED':
+            raise ValueError('An internal cylindrical fillet requires an inward cylindrical face')
+        matches = [f for f in manufacturing['features'] if f['face_ids'] == [fid] and
+                   f['type'] == 'blend_candidate_group' and f['status'] == 'needs_review']
+        if len(matches) != 1:
+            raise ValueError('Review no longer corresponds to one unresolved blend candidate')
+        pending.append((matches[0], record, geom))
+    for feature, record, geom in pending:
+        feature['type'] = 'internal_fillet'
+        feature['status'] = 'human_confirmed'
+        feature['automatic_issues_before_review'] = feature['issues']
+        feature['issues'] = []
+        feature['geometry'].update(radius_mm=geom['radius_mm'], axial_span_mm=geom['axial_span_mm'],
+                                   axis_point_mm=geom['axis_point_mm'], axis_direction=geom['axis_direction'],
+                                   axial_endpoints_mm=geom['axial_endpoints_mm'])
+        feature['human_confirmation'] = record
+    manufacturing['summary']['human_confirmed'] = len(pending)
+    manufacturing['summary']['needs_review'] = sum(f['status'] == 'needs_review' for f in manufacturing['features'])
+    manufacturing['review_application'] = {'review_file': path.name,
+                                         'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
 def match_faces(source_faces, target_faces):
     """Only accept reciprocal unique signatures; ambiguity is never resolved by index."""
     source = {i: signature(TopoDS.Face_s(source_faces.FindKey(i))) for i in range(1, source_faces.Extent()+1)}

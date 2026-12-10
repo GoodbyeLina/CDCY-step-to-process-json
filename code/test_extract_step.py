@@ -240,6 +240,49 @@ class ExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different source STEP'):
             extract(self.path, path)
 
+    def test_bound_human_review_and_stale_review_rejection(self):
+        import copy
+        import json
+        from step_features import apply_reviews, face_fingerprint
+        from OCP.TopoDS import TopoDS
+        block = BRepPrimAPI_MakeBox(30, 30, 20).Shape()
+        cutter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,-1), gp_Dir(0,0,1)), 3, 22).Shape()
+        self.write(BRepAlgoAPI_Cut(block, cutter).Shape())
+        original = extract(self.path)
+        _, shape = read_pmi(self.path, with_shape=True)
+        fid = next(f['id'] for f in original['faces'] if f['surface_type'] == 'Cylinder')
+        original['manufacturing'] = {
+            'face_mapping': {'analysis_situs_to_geometry': {34: fid}},
+            'features': [{'id': 'F1', 'face_ids': [fid], 'type': 'blend_candidate_group',
+                          'status': 'needs_review', 'issues': ['automatic_classification_unresolved'], 'geometry': {},
+                          'design_tolerances': None}],
+            'summary': {'needs_review': 1, 'validated_simple_features': 0}}
+        confirmation = {'analysis_situs_face_id': 34, 'face_fingerprint': face_fingerprint(TopoDS.Face_s(mapped(shape,TopAbs_FACE).FindKey(fid))),
+                        'decision': 'confirmed', 'type': 'internal_fillet', 'radius_mm': 3, 'confirmed_by': 'user'}
+        review = {'schema': 'cdcy.feature-review.v1', 'source_sha256': original['source']['sha256'],
+                  'confirmations': [confirmation]}
+        path = Path(self.temp.name)/'review.json'
+        path.write_text(json.dumps(review))
+        data = copy.deepcopy(original)
+        apply_reviews(data, shape, path)
+        feature = data['manufacturing']['features'][0]
+        self.assertEqual(feature['status'], 'human_confirmed')
+        self.assertEqual(feature['geometry']['radius_mm'], 3)
+        self.assertEqual(data['manufacturing']['summary']['needs_review'], 0)
+        self.assertEqual(data['manufacturing']['summary']['validated_simple_features'], 0)
+        self.assertIsNone(feature['design_tolerances'])
+        for field, wrong, message in [('source_sha256', '0'*64, 'stale'),
+                                      ('face_fingerprint', '0'*64, 'geometry changed'),
+                                      ('radius_mm', 4, 'radius disagrees')]:
+            changed = copy.deepcopy(review)
+            if field == 'source_sha256':
+                changed[field] = wrong
+            else:
+                changed['confirmations'][0][field] = wrong
+            path.write_text(json.dumps(changed))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                apply_reviews(copy.deepcopy(original), shape, path)
+
 
 if __name__ == '__main__':
     unittest.main()

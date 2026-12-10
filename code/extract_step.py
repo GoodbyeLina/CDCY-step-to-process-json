@@ -188,7 +188,7 @@ def read_pmi(filename, with_shape=False):
     return (result, shape) if with_shape else result
 
 
-def extract(filename, analysis_situs_result=None):
+def extract(filename, analysis_situs_result=None, review_file=None):
     source = Path(filename).resolve()
     # Keep all kernel IO on ASCII paths; source stays read-only.
     with tempfile.TemporaryDirectory(prefix="cdcy-geometry-") as scratch:
@@ -282,6 +282,13 @@ def extract(filename, analysis_situs_result=None):
         if analysis_situs_result is not None:
             from step_features import associate
             result["manufacturing"] = associate(result, shape, analysis_situs_result)
+            default_review = Path(__file__).resolve().parents[1]/'data/reviews'/(source.name+'.review.json')
+            selected_review = Path(review_file) if review_file is not None else default_review
+            if review_file is not None or selected_review.is_file():
+                from step_features import apply_reviews
+                apply_reviews(result, shape, selected_review)
+        elif review_file is not None:
+            raise ValueError('Review application requires --analysis-situs-result')
         for record in pmi["dimensions"] + pmi["geometric_tolerances"] + pmi["datums"]:
             for target in record["targets"]:
                 for fid in target["face_ids"]:
@@ -296,11 +303,12 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("--analysis-situs-result", type=Path,
                         help="Candidate JSON accompanied by exported model.brep and aag.json")
+    parser.add_argument("--review", type=Path, help="Human confirmations; otherwise auto-load data/reviews/<input filename>.review.json")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1]/"work/runs/step-extraction/current/geometry.json")
     args = parser.parse_args()
     if args.output.resolve() == args.input.resolve():
         parser.error("Output must not overwrite the source STEP")
-    data = extract(args.input, args.analysis_situs_result)
+    data = extract(args.input, args.analysis_situs_result, args.review)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     staging = args.output.with_suffix(args.output.suffix + ".tmp")
     staging.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
