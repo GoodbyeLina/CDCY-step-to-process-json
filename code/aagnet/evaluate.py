@@ -49,7 +49,7 @@ CLASS_MAP = {'through_hole':'through_hole','flat_bottom_blind_hole':'blind_hole'
              'drill_point_blind_hole':'blind_hole','internal_fillet':'round',
              'external_fillet':'round','conical_chamfer':'chamfer'}
 TYPE_ZH = {'through_hole':'圆通孔','internal_fillet':'内圆角','external_fillet':'外圆角',
-           'conical_chamfer':'圆锥倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
+           'conical_chamfer':'圆锥倒角','planar_chamfer':'平面倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
            'external_cylindrical_flange':'凸缘外圆','drill_point_blind_hole':'钻尖锥底盲孔',
            'through_obround_slot':'长圆通槽','cylindrical_shaft_segment':'圆柱轴段'}
 STATUS_ZH = {'geometry_checks_passed':'几何检查通过（试验）','needs_review':'待人工复核',
@@ -64,6 +64,17 @@ REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验
              'end_condition_unresolved':'端部开闭状态未确定',
              'not_a_simple_open_or_flat_bottom_hole':'不能验证为简单通孔或平底盲孔',
              'wall_boundary_not_at_axial_end':'边界未位于推定轴向端部'}
+FINISH_REASON_ZH={
+    'Full cylinder is not a two-support fillet':'完整圆柱不能直接当作两侧相切的圆角',
+    'Fillet needs two distinct tangent longitudinal supports':'未找到两个不同的、沿轴向相切的支撑面',
+    'Fillet support sweep is ambiguous or unsupported':'两侧支撑对应的圆弧范围有歧义或超出规则范围',
+    'Fillet tangent rails do not overlap axially':'两条相切边界在轴向没有共同范围',
+    'Fillet area disagrees with its tangent rails and axial range':'曲面面积与相切边界、轴向范围不一致',
+    'Cylinder patch extends outside the tangent fillet sector':'圆柱面超出两条相切边界之间的圆弧区域',
+    'Planar bevel lacks a unique pair of bounded supporting rails':'没有唯一、满足边界与支撑范围要求的倒角两侧支撑面',
+    'Chamfer is an incomplete or irregular conical strip':'圆锥条带存在不规则裁剪，当前规则不能完整验证',
+    'Conical bevel needs an axial cylinder and perpendicular planar rim':'缺少对应的同轴圆柱或垂直平面边界',
+    'Face normal/material side check failed':'曲面法向与实体内外采样检查未通过'}
 
 
 def sha(path):
@@ -185,8 +196,22 @@ def report(summary,path):
     for name,m in [('人工确认',manual),('现有程序自动验证（不等于独立人工真值）',auto)]:
         content.append(f'<tr><td>{name}</td><td>{m["class_mappable_features"]}</td><td>{m["matching_face_evaluations"]}/{m["known_face_evaluations"]}</td><td>{m["exact_group_matches"]}</td><td>{m["exact_group_and_class_matches"]}</td><td>{m["no_direct_class_features"]}</td></tr>')
     content.append('</table>')
+    if summary.get('review_reduction'):
+        r=summary['review_reduction'];rate=r['net_group_reduction']/r['before_review_required_groups'] if r['before_review_required_groups'] else 0
+        content.append(f'<h2>人工复核项变化</h2><p><b>需人工复核共 {r["before_review_required_groups"]} → {r["after_review_required_groups"]} 组，净减少 {r["net_group_reduction"]} 组（{rate:.1%}）。</b>其中 needs_review 为 {r["before_groups"]} → {r["after_groups"]} 组，另有 {r["after_rejected_hole_groups"]} 组已拒绝孔标签的外圆用途仍待确认。原常规待复核组中，{r["previous_groups_fully_geometry_checked"]}组的全部组成面通过了几何规则，{r["previous_groups_partly_geometry_checked"]}组部分通过；没有以删除未验证面来减少计数。needs_review 唯一面数 {r["before_unique_faces"]} → {r["after_unique_faces"]}。</p>')
+        content.append('<table id="review-reduction"><tr><th>零件</th><th>上一轮需人工复核</th><th>本轮需人工复核</th><th>减少</th><th>本轮needs_review组</th><th>本轮外圆用途待确认组</th></tr>')
+        for model in summary['models']:
+            if model['state']!='success':continue
+            r=model['review_reduction']
+            content.append(f'<tr><td>{esc(model["source_filename"])}</td><td>{r["before_review_required_groups"]}</td><td>{r["after_review_required_groups"]}</td><td>{r["net_group_reduction"]}</td><td>{r["after_groups"]}</td><td>{r["after_rejected_hole_groups"]}</td></tr>')
+        content.append('</table><p>以上是本试验规则下的复核队列减少量，不是实测人工工时或全零件准确率；没有完整人工标注的新倒角应先抽检。</p>')
+        content.append('<h2>本轮圆角与倒角结果</h2><table id="finishing-metrics"><tr><th>结构</th><th>几何规则通过</th><th>已有人工参考</th><th>参考面组、类型和尺寸均一致且检查通过</th><th>没有独立人工参考</th></tr>')
+        for kind,m in summary['finishing_reference_metrics'].items():
+            count=summary['finishing_prediction_counts'].get(kind,0)
+            content.append(f'<tr><td>{esc(TYPE_ZH[kind])}</td><td>{count}</td><td>{m["known_features"]}</td><td>{m["all_checks_matches"]}</td><td>{count-m["all_checks_matches"]}</td></tr>')
+        content.append('</table><p>圆角要求两侧不同支撑面的G1相切、轴向重叠、圆弧范围、面积和实体朝向一致；同一圆柱的连通面片才组合。平面倒角要求唯一的两条支撑边界及完整中间条带，还要求退让量小于保留支撑面的宽度，避免将大主体面反认作倒角；非等距倒角保留两侧尺寸，不填C值。圆锥倒角要求同轴圆柱、平面边界及有限条带，按同一圆锥与尺寸范围合并分片。变半径、球面/环面过渡、复杂裁剪及不满足条件的结构保留复核。所有尺寸为几何计算，公差为空。</p>')
     if 'baseline_metrics' in summary:
-        stage_title='原始预测 → 几何约束 → 本轮组合' if summary.get('previous_metrics') else '原始预测 → 几何约束后'
+        stage_title=summary.get('stage_comparison_title') or ('原始预测 → 几何约束 → 本轮组合' if summary.get('previous_metrics') else '原始预测 → 几何约束后')
         content.append(f'<h2>同一参考下：{stage_title}</h2><table><tr><th>对照</th><th>面类别一致</th><th>分组及类别一致</th><th>本轮其中通过几何检查</th></tr>')
         for key,label in [('human_reference_metrics','人工确认参考'),('automatic_reference_metrics','程序验证参考（非独立真值）')]:
             b=summary['baseline_metrics'][key]; a=summary[key]
@@ -198,14 +223,15 @@ def report(summary,path):
         content.append(f'</table><p>人工确认的凸缘外圆面被标为孔：{safety["before_hole_labels"]} → {safety["after_hole_labels"]}（共{safety["known_faces"]}面）。外圆只改为外圆柱面，不自动推断凸缘/轴段。原始预测文件完整性：{esc(summary["baseline_integrity"])}。</p><p class="note">本轮没有重新训练网络。对同一原始预测进行几何约束重跑；约束算法不读取人工特征答案。“候选组匹配”与“几何检查通过”分开统计。仍待复核的候选即使分组一致也不自动通过；本批次用于开发，不能替代新的独立测试集。</p>')
         if 'constraint_status_counts' in summary:
             counts=summary['constraint_status_counts']
-            content.append(f'<p>当前试验输出：{counts.get("geometry_checks_passed",0)}个孔特征通过几何检查，{counts.get("needs_review",0)}组仍待复核，{counts.get("hole_label_rejected",0)}组已拒绝孔标签。拆开错误合并组会增加候选数量，不等于识别出更多正确特征，也不表示全部人工工作已减少。</p>')
+            content.append(f'<p>当前试验输出：{counts.get("geometry_checks_passed",0)}个特征通过几何检查，{counts.get("needs_review",0)}组仍待复核，{counts.get("hole_label_rejected",0)}组已拒绝孔标签。特征合并或拆分会改变组数，需同时检查逐面验证状态。</p>')
     if 'compound_reference_metrics' in summary:
-        content.append('<h2>本轮新增：复合孔结构检查</h2><p>以下按完整结构类型单独比较，不混入上方 MFInstSeg 大类分数。算法从几何搜索，识别结束后才读取人工参考。尺寸是本轮几何计算与旧结果几何计算的一致性，并非独立测量或设计公差。开口沉孔允许共用台阶底面作为上下文，不将共用面归属给任何一个孔。</p><table><tr><th>结构</th><th>已知人工参考</th><th>面组和结构类型一致</th><th>尺寸、角色、上下文及几何检查全部通过</th><th>本轮共输出</th></tr>')
+        compound_title='复合孔结构回归检查' if summary.get('edge_finishing_enabled') else '本轮新增：复合孔结构检查'
+        content.append(f'<h2>{compound_title}</h2><p>以下按完整结构类型单独比较，不混入上方 MFInstSeg 大类分数。算法从几何搜索，识别结束后才读取人工参考。尺寸是本轮几何计算与旧结果几何计算的一致性，并非独立测量或设计公差。开口沉孔允许共用台阶底面作为上下文，不将共用面归属给任何一个孔。</p><table><tr><th>结构</th><th>已知人工参考</th><th>面组和结构类型一致</th><th>尺寸、角色、上下文及几何检查全部通过</th><th>本轮共输出</th></tr>')
         for kind,m in summary['compound_reference_metrics'].items():
             content.append(f'<tr><td>{esc(TYPE_ZH[kind])}</td><td>{m["known_features"]}</td><td>{m["exact_structure_and_group_matches"]}</td><td>{m["all_checks_matches"]}</td><td>{summary["compound_prediction_counts"].get(kind,0)}</td></tr>')
         content.append(f'</table><p>上一轮试验完整性：{esc(summary["previous_integrity"])}。复杂相交孔、多级变径孔、沉孔叠加钻尖等未支持情形保留人工复核；本轮没有提升为生产结果。</p>')
         before=summary['previous_constraint_status_counts'];after=summary['constraint_status_counts']
-        content.append(f'<p>上一轮 → 本轮：通过几何检查的孔特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。面组有拆分和合并，因此数量变化不直接等于节省的人工核对次数。</p>')
+        content.append(f'<p>上一轮 → 本轮：通过几何检查的特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。上一轮全部已通过的孔面组及尺寸保持不变。</p>' if summary.get('edge_finishing_enabled') else f'<p>上一轮 → 本轮：通过几何检查的孔特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。</p>')
     content.append('<h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换原始/约束后类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
     viewer_data = []
     for model_index,model in enumerate(summary['models']):
@@ -216,18 +242,21 @@ def report(summary,path):
         prediction = read(path.parent/'models'/model['output_filename'])
         baseline_prediction = read(model['baseline_file']) if model.get('baseline_file') else None
         previous_prediction=read(model['previous_file']) if model.get('previous_file') else None
+        statuses={i:f.get('status','raw_neural_prediction') for f in prediction['features'] for i in f['geometry_face_ids']}
         viewer_data.append({'index':model_index,'mesh':prediction['preview_mesh'],
             'face_classes':{f['geometry_face_id']:f['predicted_class'] for f in prediction['faces']},
             'raw_face_classes':{f['geometry_face_id']:f['predicted_class'] for f in (baseline_prediction or prediction)['faces']},
             'previous_face_classes':{f['geometry_face_id']:f['predicted_class'] for f in (previous_prediction or prediction)['faces']},
             'face_situs':{f['geometry_face_id']:f['analysis_situs_face_id'] for f in prediction['faces']},
+            'face_statuses':{f['geometry_face_id']:statuses.get(f['geometry_face_id'],'not_grouped') for f in prediction['faces']},
             'groups':[{'label':f'参考 {r["reference_id"]} {TYPE_ZH.get(r["reference_type"],r["reference_type"])}',
                        'faces':r['geometry_face_ids']} for r in model['comparison']]+
                      [{'label':f'当前 {p["id"]} {p["class"]} · {STATUS_ZH.get(p.get("status"),p.get("status","原始预测"))}','faces':p['geometry_face_ids']} for p in prediction['features']]+
                      ([{'label':f'原始 AI {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in baseline_prediction['features']] if baseline_prediction else [])+
                      ([{'label':f'上一轮 {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in previous_prediction['features']] if previous_prediction else [])})
-        previous_option='<option value="previous">上一轮几何约束面类别着色</option>' if previous_prediction else ''
-        content.append(f'<select class="groups" data-index="{model_index}"><option value="">当前面类别着色</option><option value="raw">原始 AI 面类别着色</option>{previous_option}</select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号和预测类别。几何修正没有神经网络分数，显示为 —。</p>')
+        previous_option=f'<option value="previous">{esc(summary.get("previous_stage_label","上一轮几何约束"))}面类别着色</option>' if previous_prediction else ''
+        status_option='<option value="status" selected>验证状态：绿色通过 / 橙色待复核 / 紫色孔标签已拒绝 / 灰色未分组</option>' if summary.get('edge_finishing_enabled') else ''
+        content.append(f'<select class="groups" data-index="{model_index}">{status_option}<option value="">当前面类别着色</option><option value="raw">原始 AI 面类别着色</option>{previous_option}</select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号、状态和预测类别。几何修正没有神经网络分数，显示为 —。</p>')
         content.append('<table><tr><th>参考特征</th><th>来源</th><th>Situs 面号</th><th>参考大类</th><th>逐面当前类别：面号 / 类别 / 神经分数</th><th>原始分组及类别</th><th>当前分组、类别与复核状态</th></tr>')
         baseline_rows={r['reference_id']:r for r in model.get('baseline_comparison',model['comparison'])}
         for r in model['comparison']:
@@ -253,6 +282,32 @@ def report(summary,path):
                 content.append(f'<tr><td>{esc(row["reference_id"])} → {esc(row["candidate_id"] or "未找到")}<br>{esc(TYPE_ZH[row["reference_type"]])}</td><td>{esc(face_ids)}<br>{esc(roles)}</td><td>{esc(context_ids)}</td><td>{dim}</td><td>{"全部一致，几何检查通过" if row["all_checks_match"] else "存在差异，需复核"}<br>公差：未提供</td></tr>')
             content.append('</table>')
         if 'constraints' in prediction:
+            finishing=[(i,f) for i,f in enumerate(prediction['features']) if f.get('structure_type') in ('internal_fillet','external_fillet','planar_chamfer','conical_chamfer')]
+            if finishing:
+                content.append('<details><summary>本轮圆角 / 倒角尺寸与分组</summary><table class="finishing-table"><tr><th>定位 / 编号</th><th>结构 / Situs面</th><th>几何计算尺寸</th><th>Situs支撑面（不归属）</th><th>独立人工参考</th></tr>')
+                known={r['candidate_id'] for r in model.get('finishing_comparison',[]) if r['all_checks_match']}
+                situs=viewer_data[-1]['face_situs']
+                for ci,p in finishing:
+                    g=p['geometry']
+                    if p['class'].endswith('fillet'):
+                        dims=f'R{g["radius_mm"]:.6g}；圆弧 {g["angular_sweep_deg"]:.6g}°；轴向范围 {g["axial_span_mm"]:.6g} mm'
+                    elif p['class']=='planar_chamfer':
+                        dims=f'两侧退让 {g["setback_a_mm"]:.6g} / {g["setback_b_mm"]:.6g} mm；与支撑面夹角 {g["angle_to_support_a_deg"]:.6g}° / {g["angle_to_support_b_deg"]:.6g}°'
+                        if g['c_size_mm'] is not None:dims+=f'；C{g["c_size_mm"]:.6g}'
+                    else:
+                        dims=f'轴向 / 径向退让 {g["axial_setback_mm"]:.6g} / {g["radial_setback_mm"]:.6g} mm；半角 {g["chamfer_angle_deg"]:.6g}°；圆锥顶角 {g["cone_included_angle_deg"]:.6g}°'
+                        if g['c_size_mm'] is not None:dims+=f'；C{g["c_size_mm"]:.6g}'
+                    content.append(f'<tr><td><button class="group-pick" data-viewer="{model_index}" data-group="{len(model["comparison"])+ci}">定位</button> {esc(p["id"])}</td><td>{esc(TYPE_ZH[p["class"]])}<br>{esc(p["analysis_situs_face_ids"])}</td><td>{esc(dims)}<br>公差：未提供</td><td>{esc([situs.get(i) for i in p["context_face_ids"]])}</td><td>{"与已有人工参考一致" if p["id"] in known else "无完整独立标注；规则通过，建议抽检"}</td></tr>')
+                content.append('</table></details>')
+            if summary.get('edge_finishing_enabled'):
+                pending=[(i,f) for i,f in enumerate(prediction['features']) if f['status']=='needs_review']
+                content.append(f'<details open><summary>剩余待复核项：{len(pending)}组</summary><table class="pending-table"><tr><th>定位 / 编号</th><th>建议类别 / Situs面</th><th>保留复核原因</th></tr>')
+                failures=(prediction['constraints'].get('edge_finishing_discovery') or {}).get('rejection_reasons_by_geometry_face_group',{})
+                for ci,p in pending:
+                    reasons=[REASON_ZH.get(r,r) for r in p.get('issues',[])]
+                    reasons+=[FINISH_REASON_ZH.get(reason,reason) for ids,reason in failures.items() if set(map(int,ids.split(',')))&set(p['geometry_face_ids'])]
+                    content.append(f'<tr><td><button class="group-pick" data-viewer="{model_index}" data-group="{len(model["comparison"])+ci}">定位</button> {esc(p["id"])}</td><td>{esc(p["class"])}<br>{esc(p["analysis_situs_face_ids"])}</td><td>{esc("；".join(dict.fromkeys(reasons)))}</td></tr>')
+                content.append('</table></details>')
             content.append('<details><summary>查看全部当前候选及复核原因（含未标注区域）</summary><table><tr><th>定位</th><th>候选</th><th>Situs 面号</th><th>状态</th><th>原因</th></tr>')
             for candidate_index,p in enumerate(prediction['features']):
                 reasons='；'.join(REASON_ZH.get(r,r) for r in p.get('issues',[])) or '同轴、连通、朝向、边界及该结构对应的几何检查通过'
@@ -266,24 +321,27 @@ const palette=['#d28548','#4393c3','#8e63b7','#d45d72','#429d78','#b59135','#587
 const classes=['chamfer','through_hole','triangular_passage','rectangular_passage','6sides_passage','triangular_through_slot','rectangular_through_slot','circular_through_slot','rectangular_through_step','2sides_through_step','slanted_through_step','Oring','blind_hole','triangular_pocket','rectangular_pocket','6sides_pocket','circular_end_pocket','rectangular_blind_slot','v_circular_end_blind_slot','h_circular_end_blind_slot','triangular_blind_step','circular_blind_step','rectangular_blind_step','round','stock'];
 classes.push('external_cylinder','unresolved_hole_candidate');palette.push('#e68b32','#c64e63');
 classes.push('counterbore','open_counterbore','drill_point_blind_hole');palette.push('#1b9d9b','#5965d9','#a050b2');
+classes.push('geometry_checks_passed','needs_review','hole_label_rejected','not_grouped');palette.push('#249b79','#e89d26','#b56dd8','#b4bec8');
+const statusNames={geometry_checks_passed:'几何检查通过',needs_review:'待复核',hole_label_rejected:'孔标签已拒绝',not_grouped:'未分组',raw_neural_prediction:'原始网络建议'};
 const records=JSON.parse(document.querySelector('#viewer-data').textContent);
 document.querySelectorAll('.group-pick').forEach(b=>b.addEventListener('click',()=>{let s=document.querySelector('select[data-index="'+b.dataset.viewer+'"]');s.value=b.dataset.group;s.dispatchEvent(new Event('change'));s.scrollIntoView({behavior:'smooth',block:'center'})}));
 for(const d of records){
  const c=document.querySelector('#view'+d.index),ctx=c.getContext('2d'),sel=document.querySelector('select[data-index="'+d.index+'"]');
  d.groups.forEach((g,i)=>{let o=document.createElement('option');o.value=i;o.textContent=g.label;sel.appendChild(o)});
- const used=[...new Set([...Object.values(d.face_classes),...Object.values(d.raw_face_classes),...Object.values(d.previous_face_classes)])];
- for(const n of used){let p=document.createElement('div'),sw=document.createElement('span');sw.style.cssText='display:inline-block;width:14px;height:14px;margin-right:6px;background:'+palette[classes.indexOf(n)];p.appendChild(sw);p.appendChild(document.createTextNode(n));document.querySelector('#legend'+d.index).appendChild(p)}
+ let legendMode=null;
+ function legend(active,selected){if(legendMode===sel.value)return;legendMode=sel.value;const box=document.querySelector('#legend'+d.index);box.replaceChildren();const entries=selected?[['所选面组','#f7bf35'],['其他面','#b6c0ca']]:[...new Set(Object.values(active))].map(n=>[statusNames[n]||n,palette[classes.indexOf(n)]||'#b4bec8']);for(const [name,color] of entries){let p=document.createElement('div'),sw=document.createElement('span');sw.style.cssText='display:inline-block;width:14px;height:14px;margin-right:6px;background:'+color;p.appendChild(sw);p.appendChild(document.createTextNode(name));box.appendChild(p)}}
  let pts=d.mesh.flatMap(f=>f.vertices),lo=[0,1,2].map(i=>Math.min(...pts.map(p=>p[i]))),hi=[0,1,2].map(i=>Math.max(...pts.map(p=>p[i]))),center=lo.map((v,i)=>(v+hi[i])/2),extent=Math.max(...hi.map((v,i)=>v-lo[i]));
  let yaw=-.65,pitch=.6,zoom=1,drag=null,moved=false,drawn=[];
  const project=p=>{let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2],xx=x*Math.cos(yaw)-y*Math.sin(yaw),yy=x*Math.sin(yaw)+y*Math.cos(yaw),depth=yy*Math.cos(pitch)+z*Math.sin(pitch),height=z*Math.cos(pitch)-yy*Math.sin(pitch),s=290/extent*zoom;return [c.width/2+xx*s,c.height/2-height*s,depth]};
- function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=['','raw','previous'].includes(sel.value)?null:new Set(d.groups[Number(sel.value)].faces),activeClasses=sel.value==='raw'?d.raw_face_classes:sel.value==='previous'?d.previous_face_classes:d.face_classes;
+ function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=['','raw','previous','status'].includes(sel.value)?null:new Set(d.groups[Number(sel.value)].faces),activeClasses=sel.value==='status'?d.face_statuses:sel.value==='raw'?d.raw_face_classes:sel.value==='previous'?d.previous_face_classes:d.face_classes;
+ legend(activeClasses,selected);
  for(const f of d.mesh){let v=f.vertices.map(project),color=selected?(selected.has(f.geometry_face_id)?'#f7bf35':'#b6c0ca'):palette[classes.indexOf(activeClasses[f.geometry_face_id])]||'#b4bec8';for(const tri of f.triangles){let p=tri.map(i=>v[i]);triangles.push({p,color,id:f.geometry_face_id,depth:p.reduce((s,v)=>s+v[2],0)/3})}}
  triangles.sort((a,b)=>a.depth-b.depth);drawn=triangles;
  for(const t of triangles){let p=t.p;ctx.beginPath();ctx.moveTo(p[0][0],p[0][1]);ctx.lineTo(p[1][0],p[1][1]);ctx.lineTo(p[2][0],p[2][1]);ctx.closePath();ctx.fillStyle=t.color;ctx.fill();ctx.strokeStyle=t.color;ctx.lineWidth=.45;ctx.stroke()}}
  sel.addEventListener('change',draw);
  c.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY];moved=false;c.setPointerCapture(e.pointerId)});
  c.addEventListener('pointermove',e=>{if(!drag)return;let dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>1)moved=true;yaw+=dx*.009;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.009));drag=[e.clientX,e.clientY];draw()});
- c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · 原始 '+d.raw_face_classes[hit.id]+' → 当前 '+d.face_classes[hit.id]});
+ c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · 原始 '+d.raw_face_classes[hit.id]+' → 当前 '+d.face_classes[hit.id]+' · '+statusNames[d.face_statuses[hit.id]]});
  c.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.3,Math.min(4,zoom*Math.exp(-e.deltaY*.001)));draw()},{passive:false});
  draw();
 }

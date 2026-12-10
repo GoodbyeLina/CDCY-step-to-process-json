@@ -7,7 +7,7 @@ import numpy as np
 from aagnet.evaluate import unique_mapping,metrics,CLASS_MAP
 from aagnet.infer import proposals_from_logits
 from aagnet.refine import constrain,cylindrical_side,same_cylinder
-from aagnet.constrained_evaluate import compound_comparison,compound_metrics
+from aagnet.constrained_evaluate import compound_comparison,compound_metrics,finishing_comparison,review_reduction
 from extract_step import extract,read_pmi,mapped
 from step_features import signature
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut,BRepAlgoAPI_Fuse
@@ -17,6 +17,11 @@ from OCP.STEPControl import STEPControl_Writer,STEPControl_AsIs
 from OCP.TopAbs import TopAbs_FACE
 from OCP.TopoDS import TopoDS
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet,BRepFilletAPI_MakeChamfer
+from OCP.BRepAdaptor import BRepAdaptor_Curve,BRepAdaptor_Surface
+from OCP.BRepFeat import BRepFeat_SplitShape
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+from OCP.TopAbs import TopAbs_EDGE
 
 
 class AAGNetEvaluationTests(unittest.TestCase):
@@ -56,6 +61,31 @@ class AAGNetEvaluationTests(unittest.TestCase):
         self.assertEqual(len(groups),1)
         self.assertEqual(groups[0]['class'],'through_hole')
         self.assertEqual(groups[0]['aagnet_face_indices'],[0,1,2])
+
+    def test_finishing_reference_match_requires_subtype_dimensions_and_checked_status(self):
+        ref={'id':'F1','type':'internal_fillet','status':'human_confirmed','face_ids':[1],
+             'geometry':{'radius_mm':2,'axial_span_mm':10}}
+        production={'manufacturing':{'features':[ref]}}
+        feature={'id':'C1','class':'internal_fillet','geometry_face_ids':[1],
+                 'geometry':dict(ref['geometry']),'status':'geometry_checks_passed'}
+        def score(f):return finishing_comparison(production,{'features':[f]})[0]
+        self.assertTrue(score(feature)['all_checks_match'])
+        for key,value in [('class','external_fillet'),('status','needs_review')]:
+            wrong=copy.deepcopy(feature);wrong[key]=value
+            self.assertFalse(score(wrong)['all_checks_match'])
+        wrong=copy.deepcopy(feature);wrong['geometry']['radius_mm']=3
+        self.assertFalse(score(wrong)['all_checks_match'])
+
+    def test_review_reduction_distinguishes_partial_resolution_and_missing_faces(self):
+        previous={'features':[{'status':'needs_review','geometry_face_ids':[1,2]}]}
+        current={'features':[{'status':'geometry_checks_passed','geometry_face_ids':[1],'structure_type':'internal_fillet'},
+                             {'status':'needs_review','geometry_face_ids':[2]}]}
+        r=review_reduction(previous,current)
+        self.assertEqual(r['previous_groups_fully_geometry_checked'],0)
+        self.assertEqual(r['previous_groups_partly_geometry_checked'],1)
+        self.assertEqual(r['before_unique_faces'],2);self.assertEqual(r['after_unique_faces'],1)
+        current['features'].pop()
+        self.assertEqual(review_reduction(previous,current)['previous_review_faces_absent_without_passing'],[2])
 
     def test_compound_scoring_requires_dimensions_roles_context_and_checked_status(self):
         geometry={'pilot_diameter_mm':6,'counterbore_diameter_mm':10,'counterbore_depth_mm':8,
@@ -270,6 +300,157 @@ class GeometryConstraintTests(unittest.TestCase):
         tool=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(5,5,-1),gp_Dir(0,0,1)),2,12).Shape()
         with self.assertRaisesRegex(ValueError,'Material obstructs'):
             assert_void(solid,tool,100)
+
+
+class EdgeFinishingTests(unittest.TestCase):
+    fixture=GeometryConstraintTests.fixture
+    cut_hole=GeometryConstraintTests.cut_hole
+    drill_bottom_solid=GeometryConstraintTests.drill_bottom_solid
+
+    def edge_at(self,shape,x,y):
+        edges=mapped(shape,TopAbs_EDGE)
+        for i in range(1,edges.Extent()+1):
+            e=TopoDS.Edge_s(edges.FindKey(i));c=BRepAdaptor_Curve(e)
+            if c.GetType().name!='GeomAbs_Line':continue
+            a,b=c.Value(c.FirstParameter()),c.Value(c.LastParameter())
+            if all(abs(q.X()-x)<1e-6 and abs(q.Y()-y)<1e-6 for q in (a,b)) and abs(a.Z()-b.Z())>1:
+                return e
+        self.fail('Requested vertical construction edge missing')
+
+    def rounded_box(self):
+        solid=BRepPrimAPI_MakeBox(20,20,20).Shape()
+        builder=BRepFilletAPI_MakeFillet(solid);builder.Add(2,self.edge_at(solid,0,0));builder.Build()
+        self.assertTrue(builder.IsDone());return builder.Shape()
+
+    def beveled_box(self,unequal=False,two=False):
+        solid=BRepPrimAPI_MakeBox(20,20,20).Shape();edge=self.edge_at(solid,0,0)
+        builder=BRepFilletAPI_MakeChamfer(solid)
+        if unequal:
+            faces=mapped(solid,TopAbs_FACE)
+            face=next(TopoDS.Face_s(faces.FindKey(i)) for i in range(1,faces.Extent()+1)
+                      if mapped(faces.FindKey(i),TopAbs_EDGE).Contains(edge))
+            builder.Add(1.,2.,edge,face)
+        else:builder.Add(2.,edge)
+        if two:builder.Add(2.,self.edge_at(solid,20,0))
+        builder.Build();self.assertTrue(builder.IsDone());return builder.Shape()
+
+    def run_finishing(self,solid):
+        geometry,shape,raw=self.fixture(solid)
+        # Neither neural classes nor human reviews provide the answer.
+        raw['features']=[]
+        for f in raw['faces']:f['predicted_class']='stock'
+        geometry['manufacturing']={'features':'poisoned human answers'}
+        saved=copy.deepcopy(raw)
+        out=constrain(geometry,shape,raw,compound_holes=True,edge_finishing=True)
+        self.assertEqual(raw,saved)
+        self.assertFalse(out['constraints']['edge_finishing_discovery']['reference_labels_used'])
+        return [f for f in out['features'] if f.get('structure_type') in ('internal_fillet','external_fillet','planar_chamfer','conical_chamfer')]
+
+    def test_external_round_requires_two_tangent_supports(self):
+        features=self.run_finishing(self.rounded_box())
+        rounds=[f for f in features if f['class']=='external_fillet']
+        self.assertEqual(len(rounds),1)
+        f=rounds[0];self.assertAlmostEqual(f['geometry']['radius_mm'],2)
+        self.assertAlmostEqual(f['geometry']['angular_sweep_deg'],90)
+        self.assertEqual(len(f['context_face_ids']),2)
+        self.assertIsNone(f['design_tolerances'])
+
+    def test_detection_is_invariant_to_world_axis_rotation(self):
+        from OCP.gp import gp_Trsf,gp_Ax1
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+        transform=gp_Trsf();transform.SetRotation(gp_Ax1(gp_Pnt(3,5,7),gp_Dir(.3,.4,.5)),.7)
+        for solid,kind in [(self.rounded_box(),'external_fillet'),(self.beveled_box(),'planar_chamfer')]:
+            with self.subTest(kind=kind):
+                rotated=BRepBuilderAPI_Transform(solid,transform,True).Shape()
+                features=[f for f in self.run_finishing(rotated) if f['class']==kind]
+                self.assertEqual(len(features),1)
+                self.assertAlmostEqual(features[0]['geometry']['radius_mm' if kind=='external_fillet' else 'c_size_mm'],2)
+
+    def test_concave_round_is_classified_inner(self):
+        solid=BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(30,30,10).Shape(),BRepPrimAPI_MakeBox(gp_Pnt(10,10,-1),21,21,12).Shape()).Shape()
+        builder=BRepFilletAPI_MakeFillet(solid);builder.Add(3,self.edge_at(solid,10,10));builder.Build()
+        self.assertTrue(builder.IsDone())
+        rounds=[f for f in self.run_finishing(builder.Shape()) if f['class']=='internal_fillet']
+        self.assertEqual(len(rounds),1);self.assertAlmostEqual(rounds[0]['geometry']['radius_mm'],3)
+
+    def test_full_cylinder_and_non_tangent_open_notch_are_not_rounds(self):
+        self.assertEqual(self.run_finishing(BRepPrimAPI_MakeCylinder(5,20).Shape()),[])
+        for x in (0,-1):
+            with self.subTest(center_x=x):
+                solid=self.cut_hole(BRepPrimAPI_MakeBox(20,20,10).Shape(),x,10,-1,4,12)
+                self.assertFalse(any(f['class'].endswith('fillet') for f in self.run_finishing(solid)))
+
+    def test_equal_planar_chamfer_measures_c_and_keeps_distinct_edges_separate(self):
+        for two in (False,True):
+            features=[f for f in self.run_finishing(self.beveled_box(two=two)) if f['class']=='planar_chamfer']
+            self.assertEqual(len(features),2 if two else 1)
+            for f in features:
+                self.assertAlmostEqual(f['geometry']['c_size_mm'],2)
+                self.assertAlmostEqual(f['geometry']['angle_to_support_a_deg'],45)
+                self.assertEqual(len(f['geometry_face_ids']),1)
+
+    def test_unequal_planar_chamfer_does_not_invent_c_size(self):
+        features=[f for f in self.run_finishing(self.beveled_box(unequal=True)) if f['class']=='planar_chamfer']
+        self.assertEqual(len(features),1);g=features[0]['geometry']
+        self.assertIsNone(g['c_size_mm'])
+        for a,b in zip(sorted([g['setback_a_mm'],g['setback_b_mm']]),[1,2]):self.assertAlmostEqual(a,b)
+
+    def test_stock_face_between_two_small_chamfers_is_not_another_chamfer(self):
+        features=self.run_finishing(self.beveled_box(two=True))
+        self.assertEqual(len(features),2)
+        self.assertTrue(all(f['geometry']['c_size_mm']<3 for f in features))
+
+    def test_cone_frustum_without_matching_cylinder_is_not_a_chamfer(self):
+        self.assertEqual(self.run_finishing(BRepPrimAPI_MakeCone(8,5,10).Shape()),[])
+
+    def test_drill_tip_remains_blind_hole_not_chamfer(self):
+        solid,_=self.drill_bottom_solid()
+        self.assertEqual(self.run_finishing(solid),[])
+
+    def test_round_split_into_two_cylindrical_patches_is_one_feature(self):
+        import math
+        solid=self.rounded_box();faces=mapped(solid,TopAbs_FACE)
+        face=next(TopoDS.Face_s(faces.FindKey(i)) for i in range(1,faces.Extent()+1)
+                  if BRepAdaptor_Surface(TopoDS.Face_s(faces.FindKey(i))).GetType().name=='GeomAbs_Cylinder')
+        q=2-math.sqrt(2)
+        splitter=BRepFeat_SplitShape(solid)
+        splitter.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(q,q,0),gp_Pnt(q,q,20)).Edge(),face)
+        splitter.Build();self.assertTrue(splitter.IsDone())
+        features=self.run_finishing(splitter.Shape())
+        rounds=[f for f in features if f['class']=='external_fillet']
+        self.assertEqual(len(rounds),1);self.assertEqual(len(rounds[0]['geometry_face_ids']),2)
+
+    def test_coplanar_split_chamfer_is_one_feature(self):
+        solid=self.beveled_box();faces=mapped(solid,TopAbs_FACE)
+        face=next(TopoDS.Face_s(faces.FindKey(i)) for i in range(1,faces.Extent()+1)
+                  if abs(BRepAdaptor_Surface(TopoDS.Face_s(faces.FindKey(i))).Plane().Axis().Direction().Z())<1e-5
+                  and abs(BRepAdaptor_Surface(TopoDS.Face_s(faces.FindKey(i))).Plane().Axis().Direction().X())>.1
+                  and abs(BRepAdaptor_Surface(TopoDS.Face_s(faces.FindKey(i))).Plane().Axis().Direction().Y())>.1)
+        splitter=BRepFeat_SplitShape(solid)
+        splitter.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0,2,10),gp_Pnt(2,0,10)).Edge(),face)
+        splitter.Build();self.assertTrue(splitter.IsDone())
+        features=[f for f in self.run_finishing(splitter.Shape()) if f['class']=='planar_chamfer']
+        self.assertEqual(len(features),1);self.assertEqual(len(features[0]['geometry_face_ids']),2)
+
+    def test_hole_interrupting_bevel_core_keeps_it_unverified(self):
+        cutter=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-1,-1,10),gp_Dir(1,1,0)),.3,8).Shape()
+        solid=BRepAlgoAPI_Cut(self.beveled_box(),cutter).Shape()
+        self.assertFalse(any(f['class']=='planar_chamfer' for f in self.run_finishing(solid)))
+
+    def test_conical_strip_halves_are_merged_and_tip_angle_is_not_chamfer_angle(self):
+        import math
+        tools=[]
+        for x in (1,-1):
+            frame=gp_Ax2(gp_Pnt(10,10,-1),gp_Dir(0,0,1),gp_Dir(x,0,0))
+            cylinder=BRepPrimAPI_MakeCylinder(frame,3,22,math.pi).Shape()
+            frame=gp_Ax2(gp_Pnt(10,10,19.5),gp_Dir(0,0,1),gp_Dir(x,0,0))
+            cone=BRepPrimAPI_MakeCone(frame,3,3.5,.5,math.pi).Shape()
+            tools.append(BRepAlgoAPI_Fuse(cylinder,cone).Shape())
+        solid=BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(20,20,20).Shape(),BRepAlgoAPI_Fuse(*tools).Shape()).Shape()
+        features=[f for f in self.run_finishing(solid) if f['class']=='conical_chamfer']
+        self.assertEqual(len(features),1);self.assertEqual(len(features[0]['geometry_face_ids']),2)
+        g=features[0]['geometry'];self.assertAlmostEqual(g['c_size_mm'],.5)
+        self.assertAlmostEqual(g['chamfer_angle_deg'],45);self.assertAlmostEqual(g['cone_included_angle_deg'],90)
 
 
 if __name__=='__main__':

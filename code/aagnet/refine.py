@@ -86,7 +86,7 @@ def compound_context(ids,records):
     return found
 
 
-def constrain(geometry,shape,raw,compound_holes=False):
+def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
     """Use only source geometry and raw network outputs; never production features."""
     face_map = mapped(shape,TopAbs_FACE)
     mapping = unique_mapping({f['aagnet_face_index']:f['signature'] for f in raw['faces']},
@@ -141,6 +141,22 @@ def constrain(geometry,shape,raw,compound_holes=False):
                 predicted[i]['structure_type']=kind
                 predicted[i]['decision_source']='geometry_verified_compound_hole'
                 predicted[i]['decision_score']=None
+    finishing_discovery=None
+    if edge_finishing and valid_solid:
+        from aagnet.edge_finishing import discover as discover_finishing
+        found,finishing_discovery=discover_finishing(geometry,shape,consumed)
+        for candidate in found:
+            kind=candidate['type'];broad='round' if kind.endswith('fillet') else 'chamfer'
+            item=add(candidate['face_ids'],kind,'geometry_checks_passed',[],candidate['geometry'])
+            item.update(structure_type=kind,broad_class=broad,
+                        context_face_ids=candidate['context_face_ids'],component_roles=candidate['component_roles'],
+                        material_evidence=candidate['material_evidence'],design_tolerances=None,
+                        tolerance_status='not_assessed_by_this_experiment')
+            for i in candidate['face_ids']:
+                predicted[i]['predicted_class']=broad
+                predicted[i]['structure_type']=kind
+                predicted[i]['decision_source']='geometry_verified_edge_finishing'
+                predicted[i]['decision_score']=None
     for group in cylinder_groups:
         if set(group)&consumed:
             if not set(group).issubset(consumed):
@@ -176,7 +192,7 @@ def constrain(geometry,shape,raw,compound_holes=False):
             predicted[i]['predicted_class'] = label
             predicted[i]['decision_source'] = 'geometry_checked_hole' if checked else 'geometry_grouped_neural_hypothesis'
             predicted[i]['decision_score'] = None
-    for group in components(outer_claimed,neighbors,lambda a,b:same_cylinder(records[a],records[b])):
+    for group in components(outer_claimed-consumed,neighbors,lambda a,b:same_cylinder(records[a],records[b])):
         add(group,'external_cylinder','hole_label_rejected',['outer_material_side_disagrees_with_hole'],
             {'semantic_limit':'External cylinder only; flange/shaft/fillet manufacturing meaning remains unconfirmed.'})
         for i in group:
@@ -210,12 +226,15 @@ def constrain(geometry,shape,raw,compound_holes=False):
             f['material_side_evidence'] = sides[i]
     return {'schema':'cdcy.aagnet-constrained.v1','source_filename':raw['source_filename'],
             'source_sha256':raw['source_sha256'],'engine':copy.deepcopy(raw['engine']),
-            'constraints':{'version':2 if compound_holes else 1,'review_labels_used':False,
+            'constraints':{'version':3 if edge_finishing else 2 if compound_holes else 1,'review_labels_used':False,
                 'compound_holes_enabled':compound_holes,'compound_discovery':discovery,
+                'edge_finishing_enabled':edge_finishing,'edge_finishing_discovery':finishing_discovery,
                 'rules':['coaxial_equal_radius_connected_cylinder_walls','trimmed_face_radial_material_probes',
                          'orientation_agreement','circular_boundary_and_end_conditions']+
                         (['compound_shoulder_and_conical_bottom_discovery','nominal_compound_void_volume_check',
-                          'overlapping_hypotheses_abstention'] if compound_holes else ['compound_step_abstention']),
+                          'overlapping_hypotheses_abstention'] if compound_holes else ['compound_step_abstention'])+
+                        (['two_support_g1_cylindrical_fillets','bounded_two_plane_bevel_with_support_scale_gate',
+                          'coaxial_conical_bevel_with_planar_rim','oriented_surface_material_probes'] if edge_finishing else []),
                 'semantic_limit':'Geometric structure checks only; no inferred machining history, design tolerances or automatic human confirmation.'},
             'faces':[predicted[i] for i in sorted(predicted)],'features':features,
             'graph_edges':copy.deepcopy(raw['graph_edges']),'actions':actions,

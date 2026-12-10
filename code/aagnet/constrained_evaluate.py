@@ -16,6 +16,53 @@ from extract_step import extract,read_pmi
 from aagnet.evaluate import read,write,sha,compare,metrics,report,CLASS_MAP
 from aagnet.refine import constrain,HOLE_CLASSES
 from aagnet.compound import COMPOUND_TYPES
+from aagnet.edge_finishing import FINISH_TYPES
+
+
+def finishing_comparison(production,prediction):
+    rows=[]
+    for ref in production['manufacturing']['features']:
+        kind=ref['type']
+        if ref['status']!='human_confirmed' or kind not in FINISH_TYPES:continue
+        matches=[f for f in prediction['features'] if f['class']==kind and set(f['geometry_face_ids'])==set(ref['face_ids'])]
+        match=matches[0] if len(matches)==1 else None
+        keys=(['radius_mm','axial_span_mm'] if kind.endswith('fillet') else
+              ['setback_a_mm','setback_b_mm','angle_to_support_a_deg','angle_to_support_b_deg','c_size_mm'] if kind=='planar_chamfer' else
+              ['axial_setback_mm','radial_setback_mm','chamfer_angle_deg','cone_included_angle_deg','c_size_mm'])
+        dimensions={k:{'reference':ref['geometry'][k],'computed':match['geometry'].get(k) if match else None}
+                    for k in keys if k in ref['geometry']}
+        dims_ok=bool(match) and bool(dimensions) and all(
+            (v['reference'] is None and v['computed'] is None) or
+            (isinstance(v['reference'],(int,float)) and isinstance(v['computed'],(int,float)) and
+             math.isclose(v['reference'],v['computed'],rel_tol=1e-7,abs_tol=1e-5)) for v in dimensions.values())
+        checked=bool(match) and match['status']=='geometry_checks_passed'
+        rows.append({'reference_id':ref['id'],'reference_type':kind,'geometry_face_ids':ref['face_ids'],
+            'candidate_id':match['id'] if match else None,'exact_structure_and_group_match':bool(match),
+            'geometry_checked_match':checked,'dimensions':dimensions,'dimensions_match':dims_ok,
+            'all_checks_match':checked and dims_ok})
+    return rows
+
+
+def review_reduction(previous,current):
+    """Count faces as well as groups, so regrouping cannot masquerade as resolution."""
+    before=[f for f in previous['features'] if f['status']=='needs_review']
+    after=[f for f in current['features'] if f['status']=='needs_review']
+    passed={i for f in current['features'] if f['status']=='geometry_checks_passed' for i in f['geometry_face_ids']}
+    prior_faces={i for f in before for i in f['geometry_face_ids']};current_faces={i for f in after for i in f['geometry_face_ids']}
+    fully=sum(set(f['geometry_face_ids']).issubset(passed) for f in before)
+    partial=sum(bool(set(f['geometry_face_ids'])&passed) and not set(f['geometry_face_ids']).issubset(passed) for f in before)
+    newly_verified={i for f in current['features'] if f.get('structure_type') in FINISH_TYPES for i in f['geometry_face_ids']}
+    return {'before_groups':len(before),'after_groups':len(after),'net_group_reduction':len(before)-len(after),
+        'before_review_required_groups':sum(f.get('review_required',f['status']!='geometry_checks_passed') for f in previous['features']),
+        'after_review_required_groups':sum(f.get('review_required',f['status']!='geometry_checks_passed') for f in current['features']),
+        'before_rejected_hole_groups':sum(f['status']=='hole_label_rejected' for f in previous['features']),
+        'after_rejected_hole_groups':sum(f['status']=='hole_label_rejected' for f in current['features']),
+        'previous_groups_fully_geometry_checked':fully,'previous_groups_partly_geometry_checked':partial,
+        'previous_groups_without_new_passed_faces':len(before)-fully-partial,
+        'before_unique_faces':len(prior_faces),'after_unique_faces':len(current_faces),
+        'previous_review_faces_now_geometry_checked':len(prior_faces&passed),
+        'previous_review_faces_absent_without_passing':sorted(prior_faces-current_faces-passed),
+        'newly_recognized_finishing_faces_outside_previous_review':len(newly_verified-prior_faces)}
 
 
 def compound_comparison(production,prediction):
@@ -64,10 +111,15 @@ def main():
     parser.add_argument('--baseline',type=Path,default=ROOT/'work/runs/aagnet-mfinstseg/current')
     parser.add_argument('--output',type=Path)
     parser.add_argument('--compound-holes',action='store_true',help='Discover and validate stepped and conical-bottom holes')
+    parser.add_argument('--edge-finishing',action='store_true',help='Enable compound holes plus analytic fillet/chamfer discovery')
     args = parser.parse_args(); baseline = args.baseline.resolve()
-    previous=ROOT/'work/runs/aagnet-geometry-constraints/current'
-    output=(args.output or (ROOT/'work/runs/aagnet-compound-holes/current' if args.compound_holes else previous)).resolve()
-    frozen_dirs=[baseline]+([previous] if args.compound_holes else [])
+    compound_enabled=args.compound_holes or args.edge_finishing
+    geometry_previous=ROOT/'work/runs/aagnet-geometry-constraints/current'
+    previous=ROOT/'work/runs/aagnet-compound-holes/current' if args.edge_finishing else geometry_previous
+    task='aagnet-edge-finishing' if args.edge_finishing else 'aagnet-compound-holes' if compound_enabled else 'aagnet-geometry-constraints'
+    suffix='.finishing.json' if args.edge_finishing else '.compound.json' if compound_enabled else '.constrained.json'
+    output=(args.output or ROOT/'work/runs'/task/'current').resolve()
+    frozen_dirs=[baseline]+([geometry_previous] if compound_enabled else [])+([previous] if args.edge_finishing else [])
     if not output.is_relative_to(ROOT/'work') or any(output.is_relative_to(p) or p.is_relative_to(output) for p in frozen_dirs):
         parser.error('Output must be in work/ and separate from all frozen experiment inputs')
     worksheet = ROOT/'data/output/batch/人工核对清单.md'
@@ -78,20 +130,23 @@ def main():
     protected += [ROOT/'data/raw/2026/7-1'/n for n in names]
     before = {str(p):sha(p) for p in protected}
     frozen = {str(p):sha(p) for p in baseline.rglob('*') if p.is_file()}
-    prior_hashes={str(p):sha(p) for p in previous.rglob('*') if p.is_file()} if args.compound_holes else {}
+    prior_hashes={str(p):sha(p) for directory in frozen_dirs[1:] for p in directory.rglob('*') if p.is_file()}
     summary = {'schema':'cdcy.aagnet-constrained-evaluation.v1','models':[],
-        'title':'AAGNet：沉孔、开口沉孔与钻尖盲孔自动组合对比' if args.compound_holes else 'AAGNet：同轴、连通、内外朝向约束前后对比',
-        'compound_holes_enabled':args.compound_holes,
+        'title':'AAGNet：圆角与倒角自动识别组合对比' if args.edge_finishing else 'AAGNet：沉孔、开口沉孔与钻尖盲孔自动组合对比' if compound_enabled else 'AAGNet：同轴、连通、内外朝向约束前后对比',
+        'compound_holes_enabled':compound_enabled,'edge_finishing_enabled':args.edge_finishing,
         'class_mapping':CLASS_MAP,'baseline_directory':str(baseline),
         'experiment_scope':'Frozen network outputs, new geometry postprocessing; no retraining or production writes.',
         'reference_scope':'Partial known-feature agreement only. Development set, not an independent generalization benchmark.',
         'known_external_surface_safety':{'known_faces':0,'before_hole_labels':0,'after_hole_labels':0}}
-    if args.compound_holes:
+    if compound_enabled:
         summary['previous_constraint_status_counts']=read(previous/'summary.json')['constraint_status_counts']
+    if args.edge_finishing:
+        summary['stage_comparison_title']='原始预测 → 上一轮复合孔组合 → 本轮圆角/倒角'
+        summary['previous_stage_label']='上一轮复合孔组合'
     output.mkdir(parents=True,exist_ok=True)
     try:
         for k,name in enumerate(names,1):
-            item = {'source_filename':name,'output_filename':name+('.compound.json' if args.compound_holes else '.constrained.json'),
+            item = {'source_filename':name,'output_filename':name+suffix,
                     'baseline_file':str(baseline/'models'/(name+'.aagnet.json'))}
             try:
                 source = ROOT/'data/raw/2026/7-1'/name
@@ -106,20 +161,33 @@ def main():
                 with tempfile.TemporaryDirectory(prefix='cdcy-constraints-') as temp:
                     local = Path(temp)/'input.step'; shutil.copyfile(source,local)
                     _,shape = read_pmi(local,with_shape=True)
-                    constrained = constrain(geometry,shape,raw,compound_holes=args.compound_holes)
+                    constrained = constrain(geometry,shape,raw,compound_holes=compound_enabled,edge_finishing=args.edge_finishing)
                 constrained['baseline_output_sha256'] = sha(item['baseline_file'])
                 constrained['constraints']['implementation_sha256'] = sha(ROOT/'code/aagnet/refine.py')
                 constrained['constraints']['geometry_validators_sha256']=sha(ROOT/'code/step_features.py')
-                if args.compound_holes:
+                if compound_enabled:
                     constrained['constraints']['compound_implementation_sha256']=sha(ROOT/'code/aagnet/compound.py')
+                if args.edge_finishing:
+                    constrained['constraints']['edge_finishing_implementation_sha256']=sha(ROOT/'code/aagnet/edge_finishing.py')
                 production = read(ROOT/'data/output/batch/models'/(name+'.json'))
                 original_rows = compare(production,copy.deepcopy(raw),source)
                 rows = compare(production,constrained,source)
-                if args.compound_holes:
-                    prior_file=previous/'models'/(name+'.constrained.json')
+                if compound_enabled:
+                    prior_file=previous/'models'/(name+('.compound.json' if args.edge_finishing else '.constrained.json'))
                     prior=read(prior_file)
                     item.update(previous_file=str(prior_file),previous_comparison=compare(production,prior,source),
                         compound_comparison=compound_comparison(production,constrained))
+                    if args.edge_finishing:
+                        item.update(finishing_comparison=finishing_comparison(production,constrained),
+                            review_reduction=review_reduction(prior,constrained),
+                            finishing_prediction_counts=constrained['constraints']['edge_finishing_discovery']['accepted_counts'])
+                        prior_passed={tuple(sorted(f['geometry_face_ids'])):f for f in prior['features'] if f['status']=='geometry_checks_passed'}
+                        current_passed={tuple(sorted(f['geometry_face_ids'])):f for f in constrained['features'] if f['status']=='geometry_checks_passed'}
+                        item['previous_verified_groups_preserved']=all(ids in current_passed and f['class']==current_passed[ids]['class']
+                            and all(current_passed[ids]['geometry'].get(k)==v for k,v in f['geometry'].items()) for ids,f in prior_passed.items())
+                        if not item['previous_verified_groups_preserved']:raise ValueError('Previously verified geometry changed')
+                        if item['review_reduction']['previous_review_faces_absent_without_passing']:
+                            raise ValueError('Review faces disappeared without geometric validation')
                 write(output/'models'/item['output_filename'],constrained)
                 original_faces = {f['geometry_face_id']:f for f in raw['faces']}
                 current_faces = {f['geometry_face_id']:f for f in constrained['faces']}
@@ -151,17 +219,24 @@ def main():
         rows = [r for m in summary['models'] for r in m.get('comparison',[])]
         original_rows = [r for m in summary['models'] for r in m.get('baseline_comparison',[])]
         summary['baseline_metrics'] = {}
-        summary['previous_metrics'] = {} if args.compound_holes else None
+        summary['previous_metrics'] = {} if compound_enabled else None
         for key,status in [('human_reference_metrics','human_confirmed'),('automatic_reference_metrics','validated_simple_geometry')]:
             summary[key] = score_rows(rows,status)
             summary['baseline_metrics'][key] = score_rows(original_rows,status)
-            if args.compound_holes:
+            if compound_enabled:
                 summary['previous_metrics'][key]=score_rows([r for m in summary['models'] for r in m.get('previous_comparison',[])],status)
-        if args.compound_holes:
-            summary['compound_reference_metrics']=compound_metrics([r for m in summary['models'] for r in m.get('compound_comparison',[])])
+        if compound_enabled:
+            summary['compound_reference_metrics']=compound_metrics([r for m in summary['models'] if m['state']=='success' for r in m.get('compound_comparison',[])])
             summary['compound_prediction_counts']=dict(Counter(f['class'] for m in summary['models'] if m['state']=='success'
                 for f in read(output/'models'/m['output_filename'])['features'] if f['class'] in COMPOUND_TYPES))
             summary['compound_dimension_scope']='Agreement with existing geometry-computed dimensions, not independent metrology or design tolerances.'
+        if args.edge_finishing:
+            finishing_rows=[r for m in summary['models'] if m['state']=='success' for r in m.get('finishing_comparison',[])]
+            summary['finishing_reference_metrics']={kind:{'known_features':sum(r['reference_type']==kind for r in finishing_rows),
+                'all_checks_matches':sum(r['reference_type']==kind and r['all_checks_match'] for r in finishing_rows)} for kind in sorted(FINISH_TYPES)}
+            summary['finishing_prediction_counts']=dict(sum((Counter(m.get('finishing_prediction_counts',{})) for m in summary['models'] if m['state']=='success'),Counter()))
+            reductions=[m['review_reduction'] for m in summary['models'] if m['state']=='success']
+            summary['review_reduction']={k:sum(r[k] for r in reductions) for k in reductions[0] if k!='previous_review_faces_absent_without_passing'} if reductions else {}
         summary['protected_file_hashes'] = before
         summary['frozen_baseline_hashes'] = frozen
         summary['frozen_previous_hashes']=prior_hashes
@@ -169,8 +244,11 @@ def main():
         report(summary,output/'report.html')
     print(json.dumps({k:summary[k] for k in ('successful_models','human_reference_metrics','automatic_reference_metrics',
         'known_external_surface_safety','production_integrity','baseline_integrity')},ensure_ascii=False))
-    if args.compound_holes:
+    if compound_enabled:
         print(json.dumps(summary['compound_reference_metrics'],ensure_ascii=False))
+    if args.edge_finishing:
+        print(json.dumps({'finishing_reference_metrics':summary['finishing_reference_metrics'],
+                          'review_reduction':summary['review_reduction']},ensure_ascii=False))
     return 0 if summary['successful_models']==10 and summary['production_integrity']==summary['baseline_integrity']==summary['previous_integrity']=='unchanged' else 1
 
 
