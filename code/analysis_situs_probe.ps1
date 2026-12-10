@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$InputPath,
     [string]$Executable = 'F:\Program Files\ASitus\asiExe.exe',
     [string]$OutputDirectory = "$PSScriptRoot/../work/runs/analysis-situs/current",
-    [switch]$ExportGeometry
+    [switch]$ExportGeometry,
+    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $InputPath).Path
@@ -41,13 +42,16 @@ exit
     $env:ASI_TCL_SCRIPTS = (Join-Path (Split-Path $exe) 'tcl').Replace('\','/')
     $env:CDCY_EXPORT_GEOMETRY = if ($ExportGeometry) { '1' } else { '0' }
     $process = Start-Process -FilePath $exe -ArgumentList ('/runscript=' + "$scratch/probe.tcl".Replace('\','/')) -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden -RedirectStandardOutput "$scratch/stdout.log" -RedirectStandardError "$scratch/stderr.log" -PassThru
-    if (-not $process.WaitForExit(60000)) {
+    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $process.Kill(); $process.WaitForExit()
         throw 'Analysis Situs probe timed out.'
     }
     $process.WaitForExit()
     Get-Content "$scratch/stdout.log","$scratch/stderr.log" | Set-Content "$output/probe.log" -Encoding utf8
-    if ($process.ExitCode -ne 0) { throw "Analysis Situs exited with $($process.ExitCode). See $output/probe.log" }
+    if ($process.ExitCode -ne 0) {
+        $detail = (Get-Content -LiteralPath "$output/probe.log" -Tail 12) -join "`n"
+        throw "Analysis Situs exited with $($process.ExitCode). $detail"
+    }
     $lines = @(Get-Content "$scratch/results.txt")
     if ($lines[0] -notmatch '^VALID: [01]$') { throw "Unexpected load/validity result: $($lines[0])" }
     $sets = [ordered]@{}

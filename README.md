@@ -17,7 +17,7 @@ PMI 使用 XDE 读取文件中的语义尺寸、公差和基准信息，并通�
 运行验证测试：
 
 ```powershell
-./.venv/Scripts/python.exe -m unittest discover -s code -p test_extract_step.py -v
+./.venv/Scripts/python.exe -m unittest discover -s code -p 'test_*.py' -v
 ```
 
 Analysis Situs 候选面识别：
@@ -39,7 +39,24 @@ Analysis Situs 候选面识别：
 
 `features.json` 的 `manufacturing.features` 包含特征类型、组成面、尺寸、位置/轴线、验证状态和 PMI 引用。支持简单圆通孔、平底盲孔、圆柱轴段、长圆通槽及平底长圆型腔；一般型腔、复杂相交特征和无法验证的圆角保留 `needs_review`。深度只在完整边界和端部检查通过后填写。`pmi` 保留源标注及目标关联；未分组和未映射候选另行列出，不能把部分覆盖当作全零件识别完成。
 
-上述命令无界面运行，重复运行更新当前结果。批量遍历目录、断点续跑尚未实现；为不同零件指定不同输出目录可避免结果互相覆盖。
+上述命令无界面运行，重复运行更新当前结果。
+
+批量识别整个文件夹（默认递归识别 `.step/.stp`，忽略大小写）：
+
+```powershell
+./.venv/Scripts/python.exe ./code/batch_step.py 'data/raw/2026/7-1'
+```
+
+默认输出到 `data/output/batch/`：`models/` 下按输入的相对目录保存每个零件的一份 JSON，例如 `models/子目录/零件.STEP.json`；扩展名和相对目录保留，同名文件不相互覆盖。`batch-summary.json` 汇总处理状态、错误、待核对项和 PMI 缺失情况，并在每件处理后更新。另保留一个固定的 `.batch.lock` 防止同时写入同一批次。
+
+- 同一文件夹再次运行：跳过输入、人工确认、程序及运行库未变化且输出完整的成功项，自动重试失败或中断项。
+- 修复模型后只重试失败项：追加 `--retry-failed`。若需全部重跑，追加 `--force`。
+- 自定义输出：`--output 'data/output/另一批次'`。同一输出目录绑定同一输入根目录；更换输入根目录请使用另一输出目录。
+- 每个识别/提取阶段默认超时 180 秒，可用 `--timeout 300` 调整；单件超时、程序崩溃或坏文件不阻断其他模型。
+- `--no-recursive` 只处理当前目录；`--reviews-dir 'data/reviews'` 指定人工确认目录。先查相对目录下的同名确认，再查根目录同名确认；记录不匹配时该件报错，不能静默套用。
+- 中间 BREP、AAG 和详细日志默认在临时目录处理后清理；只有显式 `--keep-debug` 才保存到输出目录 `.debug/`。源 STEP 不修改。
+- 处理失败会移除本程序此前生成的该件旧结果，避免把旧数据当作本次成功；不覆盖不属于本批次的已有文件。输入中移除的模型不再列入本次汇总，其历史输出不自动清理，消费结果应以本次汇总中的成功项为准。
+- 批处理结束：有失败项时返回码为 1，启动配置错误为 2；成功处理不等于所有特征均已识别，仍须检查 `needs_review` 和 `partial_feature_coverage`。
 
 人工确认独立保存在 `data/reviews/<STEP文件名>.review.json`，提取时自动加载，也可用 `--review` 指定文件。目前支持单面内圆角确认：记录源 STEP 的 SHA-256、Analysis Situs 面编号、几何指纹、半径和用户确认依据。文件、几何、候选对应关系或半径不一致时拒绝套用。已确认特征标记 `human_confirmed`，与自动验证分开统计，不补造设计公差。记录属于本地生产数据，按现有 `.gitignore` 不上传；请随原始资料保留。
 
