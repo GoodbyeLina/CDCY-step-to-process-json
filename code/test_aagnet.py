@@ -87,6 +87,8 @@ class AAGNetEvaluationTests(unittest.TestCase):
         self.assertEqual(r['before_unique_faces'],2);self.assertEqual(r['after_unique_faces'],1)
         current['features'].pop()
         self.assertEqual(review_reduction(previous,current)['previous_review_faces_absent_without_passing'],[2])
+        prior={'features':[{'status':'geometry_checks_passed','geometry_face_ids':[3],'structure_type':'internal_fillet'}]}
+        self.assertEqual(review_reduction(prior,prior)['newly_recognized_finishing_faces_outside_previous_review'],0)
 
     def test_compound_scoring_requires_dimensions_roles_context_and_checked_status(self):
         geometry={'pilot_diameter_mm':6,'counterbore_diameter_mm':10,'counterbore_depth_mm':8,

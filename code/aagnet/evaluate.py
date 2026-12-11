@@ -50,6 +50,12 @@ TYPE_ZH = {'through_hole':'圆通孔','internal_fillet':'内圆角','external_fi
            'conical_chamfer':'圆锥倒角','planar_chamfer':'平面倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
            'external_cylindrical_flange':'凸缘外圆','drill_point_blind_hole':'钻尖锥底盲孔',
            'through_obround_slot':'长圆通槽','cylindrical_shaft_segment':'圆柱轴段'}
+TYPE_ZH.update(rectangular_pocket='矩形口袋',rectangular_through_slot='矩形通槽',
+    open_rectangular_step='开口矩形台阶/槽',prismatic_pocket='多边形直壁口袋',
+    open_prismatic_step='开口直壁台阶',complex_prismatic_cavity='多层直壁型腔',
+    multi_step_through_hole='多级阶梯通孔',multi_step_flat_bottom_blind_hole='多级平底盲孔',
+    stepped_drill_point_blind_hole='阶梯孔与钻尖盲孔组合',countersunk_through_hole='锥形沉头通孔',
+    countersunk_blind_hole='锥形沉头盲孔',intersecting_hole_network='交叉通孔组合')
 STATUS_ZH = {'geometry_checks_passed':'几何检查通过（试验）','needs_review':'待人工复核',
              'hole_label_rejected':'孔标签已拒绝，外圆用途待复核','raw_neural_prediction':'原始网络建议'}
 REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验证该非孔特征',
@@ -163,6 +169,13 @@ def report(summary,path):
     for name,m in [('人工确认',manual),('现有程序自动验证（不等于独立人工真值）',auto)]:
         content.append(f'<tr><td>{name}</td><td>{m["class_mappable_features"]}</td><td>{m["matching_face_evaluations"]}/{m["known_face_evaluations"]}</td><td>{m["exact_group_matches"]}</td><td>{m["exact_group_and_class_matches"]}</td><td>{m["no_direct_class_features"]}</td></tr>')
     content.append('</table>')
+    if summary.get('extended_features_enabled'):
+        content.append('<h2>本轮新增规则：槽腔与复杂孔</h2><p class="note">下列数量仅表示几何规则通过，没有完整独立人工真值。直壁多层型腔由逐层空腔校验的单元组成；单侧台阶有多个进入方向时不指定统一加工深度。完整圆锥孔口可以测量，但沉头紧固用途与去毛刺倒角意图仍需设计资料确认。本页只读，不保存复核意见。</p><table id="extended-metrics"><tr><th>结构</th><th>规则通过数量</th></tr>')
+        for kind,count in summary.get('extended_prediction_counts',{}).items():
+            content.append(f'<tr><td>{esc(TYPE_ZH.get(kind,kind))}</td><td>{count}</td></tr>')
+        if not summary.get('extended_prediction_counts'):
+            content.append('<tr><td colspan="2">本批没有新增结构满足完整规则；候选保留复核。规则的构造模型测试与本批真实零件结果分开记录。</td></tr>')
+        content.append('</table>')
     if summary.get('review_reduction'):
         r=summary['review_reduction'];rate=r['net_group_reduction']/r['before_review_required_groups'] if r['before_review_required_groups'] else 0
         content.append(f'<h2>人工复核项变化</h2><p><b>需人工复核共 {r["before_review_required_groups"]} → {r["after_review_required_groups"]} 组，净减少 {r["net_group_reduction"]} 组（{rate:.1%}）。</b>其中 needs_review 为 {r["before_groups"]} → {r["after_groups"]} 组，另有 {r["after_rejected_hole_groups"]} 组已拒绝孔标签的外圆用途仍待确认。原常规待复核组中，{r["previous_groups_fully_geometry_checked"]}组的全部组成面通过了几何规则，{r["previous_groups_partly_geometry_checked"]}组部分通过；没有以删除未验证面来减少计数。needs_review 唯一面数 {r["before_unique_faces"]} → {r["after_unique_faces"]}。</p>')
@@ -196,9 +209,12 @@ def report(summary,path):
         content.append(f'<h2>{compound_title}</h2><p>以下按完整结构类型单独比较，不混入上方 MFInstSeg 大类分数。算法从几何搜索，识别结束后才读取人工参考。尺寸是本轮几何计算与旧结果几何计算的一致性，并非独立测量或设计公差。开口沉孔允许共用台阶底面作为上下文，不将共用面归属给任何一个孔。</p><table><tr><th>结构</th><th>已知人工参考</th><th>面组和结构类型一致</th><th>尺寸、角色、上下文及几何检查全部通过</th><th>本轮共输出</th></tr>')
         for kind,m in summary['compound_reference_metrics'].items():
             content.append(f'<tr><td>{esc(TYPE_ZH[kind])}</td><td>{m["known_features"]}</td><td>{m["exact_structure_and_group_matches"]}</td><td>{m["all_checks_matches"]}</td><td>{summary["compound_prediction_counts"].get(kind,0)}</td></tr>')
-        content.append(f'</table><p>上一轮试验完整性：{esc(summary["previous_integrity"])}。复杂相交孔、多级变径孔、沉孔叠加钻尖等未支持情形保留人工复核；本轮没有提升为生产结果。</p>')
+        scope=('新增规则仅支持已验证的直壁型腔、多级孔、完整沉头孔与贯通交叉孔；曲面型腔、盲支孔、复杂裁剪仍保留复核。' if summary.get('extended_features_enabled') else
+               '复杂相交孔、多级变径孔、沉孔叠加钻尖等未支持情形保留人工复核；')
+        content.append(f'</table><p>上一轮试验完整性：{esc(summary["previous_integrity"])}。{scope}本轮没有提升为生产结果。</p>')
         before=summary['previous_constraint_status_counts'];after=summary['constraint_status_counts']
-        content.append(f'<p>上一轮 → 本轮：通过几何检查的特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。上一轮全部已通过的孔面组及尺寸保持不变。</p>' if summary.get('edge_finishing_enabled') else f'<p>上一轮 → 本轮：通过几何检查的孔特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。</p>')
+        preserve_text='上一轮已验证面仍须通过本轮校验；如重组为完整结构，单独记录重组关系。' if summary.get('extended_features_enabled') else '上一轮全部已通过的孔面组及尺寸保持不变。'
+        content.append(f'<p>上一轮 → 本轮：通过几何检查的特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。{preserve_text}</p>' if summary.get('edge_finishing_enabled') else f'<p>上一轮 → 本轮：通过几何检查的孔特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。</p>')
     content.append('<h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换原始/约束后类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
     viewer_data = []
     for model_index,model in enumerate(summary['models']):
@@ -249,6 +265,30 @@ def report(summary,path):
                 content.append(f'<tr><td>{esc(row["reference_id"])} → {esc(row["candidate_id"] or "未找到")}<br>{esc(TYPE_ZH[row["reference_type"]])}</td><td>{esc(face_ids)}<br>{esc(roles)}</td><td>{esc(context_ids)}</td><td>{dim}</td><td>{"全部一致，几何检查通过" if row["all_checks_match"] else "存在差异，需复核"}<br>公差：未提供</td></tr>')
             content.append('</table>')
         if 'constraints' in prediction:
+            if summary.get('extended_features_enabled'):
+                from aagnet.bores import BORE_TYPES
+                from aagnet.prismatic import PRISMATIC_TYPES
+                added=[(i,p) for i,p in enumerate(prediction['features']) if p.get('structure_type') in BORE_TYPES|PRISMATIC_TYPES]
+                content.append('<details open><summary>新增槽腔 / 复杂孔结构与尺寸</summary><table class="extended-table"><tr><th>定位 / 编号</th><th>结构 / Situs面号</th><th>几何尺寸与结构</th><th>状态</th></tr>')
+                if not added:content.append('<tr><td colspan="4">本件没有新增结构满足完整规则，不能据此认定不存在这些特征。</td></tr>')
+                for ci,p in added:
+                    g=p['geometry'];dims=[]
+                    for key,label in [('depth_mm','深度'),('length_mm','长'),('width_mm','宽'),('through_depth_mm','贯通深度'),('total_axial_depth_mm','总轴向深度')]:
+                        if key in g:dims.append(f'{label}：'+('需选择进入方向' if g[key] is None else f'{g[key]:.6g} mm'))
+                    rect=g.get('rectangular_dimensions')
+                    if rect:dims.append(f'底面 {rect["length_mm"]:.6g} × {rect["width_mm"]:.6g} mm')
+                    for segment in g.get('segments',[]):dims.append(f'圆柱段 Φ{segment["diameter_mm"]:.6g} × {segment["length_mm"]:.6g} mm')
+                    for cone in g.get('cones',[]):dims.append(f'圆锥直径 {cone["diameters_mm"]} mm；轴向长 {cone["axial_length_mm"]:.6g} mm；顶角 {cone["included_angle_deg"]:.6g}°')
+                    for bore in g.get('bores',[]):dims.append(f'孔 Φ{bore["diameter_mm"]:.6g}；轴向范围 {bore["axial_span_mm"]:.6g} mm；轴向 {bore["axis_direction"]}')
+                    for cell in g.get('cells',[]):dims.append(f'底面标高 {cell["floor_level_mm"]:.6g} mm；本层深 {cell["depth_mm"]:.6g} mm；底面积 {cell["floor_area_mm2"]:.6g} mm²')
+                    for view in g.get('orientation_alternatives',[]):
+                        if 'opening_direction' in view:dims.append(f'可进入方向 {view["opening_direction"]}；该方向深度 {view["depth_mm"]:.6g} mm')
+                        else:dims.append(f'可贯通方向 {view["axis_direction"]}；该方向贯通深度 {view["through_depth_mm"]:.6g} mm')
+                    for view in g.get('alternative_step_views',[]):
+                        dims.append('也可按开口台阶/有底槽解释；该进入方向深度：'+('未指定' if view['depth_mm'] is None else f'{view["depth_mm"]:.6g} mm'))
+                    dim_html='<br>'.join(esc(d) for d in dims)
+                    content.append(f'<tr><td><button class="group-pick" data-viewer="{model_index}" data-group="{len(model["comparison"])+ci}">定位</button> {esc(p["id"])}</td><td>{esc(TYPE_ZH.get(p["class"],p["class"]))}<br>{esc(p["analysis_situs_face_ids"])}</td><td>{dim_html}<br>公差：未提供</td><td>几何检查通过；无完整独立人工标注</td></tr>')
+                content.append('</table></details>')
             finishing=[(i,f) for i,f in enumerate(prediction['features']) if f.get('structure_type') in ('internal_fillet','external_fillet','planar_chamfer','conical_chamfer')]
             if finishing:
                 content.append('<details><summary>本轮圆角 / 倒角尺寸与分组</summary><table class="finishing-table"><tr><th>定位 / 编号</th><th>结构 / Situs面</th><th>几何计算尺寸</th><th>Situs支撑面（不归属）</th><th>独立人工参考</th></tr>')

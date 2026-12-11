@@ -53,6 +53,7 @@ def review_reduction(previous,current):
     fully=sum(set(f['geometry_face_ids']).issubset(passed) for f in before)
     partial=sum(bool(set(f['geometry_face_ids'])&passed) and not set(f['geometry_face_ids']).issubset(passed) for f in before)
     newly_verified={i for f in current['features'] if f.get('structure_type') in FINISH_TYPES for i in f['geometry_face_ids']}
+    previous_passed={i for f in previous['features'] if f['status']=='geometry_checks_passed' for i in f['geometry_face_ids']}
     return {'before_groups':len(before),'after_groups':len(after),'net_group_reduction':len(before)-len(after),
         'before_review_required_groups':sum(f.get('review_required',f['status']!='geometry_checks_passed') for f in previous['features']),
         'after_review_required_groups':sum(f.get('review_required',f['status']!='geometry_checks_passed') for f in current['features']),
@@ -63,7 +64,7 @@ def review_reduction(previous,current):
         'before_unique_faces':len(prior_faces),'after_unique_faces':len(current_faces),
         'previous_review_faces_now_geometry_checked':len(prior_faces&passed),
         'previous_review_faces_absent_without_passing':sorted(prior_faces-current_faces-passed),
-        'newly_recognized_finishing_faces_outside_previous_review':len(newly_verified-prior_faces)}
+        'newly_recognized_finishing_faces_outside_previous_review':len(newly_verified-prior_faces-previous_passed)}
 
 
 def compound_comparison(production,prediction):
@@ -113,14 +114,19 @@ def main():
     parser.add_argument('--output',type=Path)
     parser.add_argument('--compound-holes',action='store_true',help='Discover and validate stepped and conical-bottom holes')
     parser.add_argument('--edge-finishing',action='store_true',help='Enable compound holes plus analytic fillet/chamfer discovery')
+    parser.add_argument('--extended-features',action='store_true',help='Enable whole complex bores and straight-wall prismatic cavity rules')
     args = parser.parse_args(); baseline = args.baseline.resolve()
+    args.edge_finishing = args.edge_finishing or args.extended_features
     compound_enabled=args.compound_holes or args.edge_finishing
     geometry_previous=ROOT/'work/runs/aagnet-geometry-constraints/current'
-    previous=ROOT/'work/runs/aagnet-compound-holes/current' if args.edge_finishing else geometry_previous
-    task='aagnet-edge-finishing' if args.edge_finishing else 'aagnet-compound-holes' if compound_enabled else 'aagnet-geometry-constraints'
-    suffix='.finishing.json' if args.edge_finishing else '.compound.json' if compound_enabled else '.constrained.json'
+    previous=(ROOT/'work/runs/aagnet-edge-finishing/current' if args.extended_features else
+              ROOT/'work/runs/aagnet-compound-holes/current' if args.edge_finishing else geometry_previous)
+    task='prismatic-complex-holes' if args.extended_features else 'aagnet-edge-finishing' if args.edge_finishing else 'aagnet-compound-holes' if compound_enabled else 'aagnet-geometry-constraints'
+    suffix='.extended.json' if args.extended_features else '.finishing.json' if args.edge_finishing else '.compound.json' if compound_enabled else '.constrained.json'
     output=(args.output or ROOT/'work/runs'/task/'current').resolve()
     frozen_dirs=[baseline]+([geometry_previous] if compound_enabled else [])+([previous] if args.edge_finishing else [])
+    if args.extended_features:
+        frozen_dirs.append(ROOT/'work/runs/aagnet-compound-holes/current')
     if not output.is_relative_to(ROOT/'work') or any(output.is_relative_to(p) or p.is_relative_to(output) for p in frozen_dirs):
         parser.error('Output must be in work/ and separate from all frozen experiment inputs')
     worksheet = ROOT/'data/output/batch/人工核对清单.md'
@@ -133,7 +139,8 @@ def main():
     frozen = {str(p):sha(p) for p in baseline.rglob('*') if p.is_file()}
     prior_hashes={str(p):sha(p) for directory in frozen_dirs[1:] for p in directory.rglob('*') if p.is_file()}
     summary = {'schema':'cdcy.aagnet-constrained-evaluation.v1','models':[],
-        'title':'AAGNet：圆角与倒角自动识别组合对比' if args.edge_finishing else 'AAGNet：沉孔、开口沉孔与钻尖盲孔自动组合对比' if compound_enabled else 'AAGNet：同轴、连通、内外朝向约束前后对比',
+        'title':'槽腔、台阶与复杂孔几何规则对比' if args.extended_features else 'AAGNet：圆角与倒角自动识别组合对比' if args.edge_finishing else 'AAGNet：沉孔、开口沉孔与钻尖盲孔自动组合对比' if compound_enabled else 'AAGNet：同轴、连通、内外朝向约束前后对比',
+        'extended_features_enabled':args.extended_features,
         'compound_holes_enabled':compound_enabled,'edge_finishing_enabled':args.edge_finishing,
         'class_mapping':CLASS_MAP,'baseline_directory':str(baseline),
         'experiment_scope':'Frozen network outputs, new geometry postprocessing; no retraining or production writes.',
@@ -144,6 +151,9 @@ def main():
     if args.edge_finishing:
         summary['stage_comparison_title']='原始预测 → 上一轮复合孔组合 → 本轮圆角/倒角'
         summary['previous_stage_label']='上一轮复合孔组合'
+    if args.extended_features:
+        summary['stage_comparison_title']='原始预测 → 上一轮圆角/倒角 → 本轮槽腔/复杂孔'
+        summary['previous_stage_label']='上一轮圆角/倒角规则'
     output.mkdir(parents=True,exist_ok=True)
     try:
         for k,name in enumerate(names,1):
@@ -162,7 +172,8 @@ def main():
                 with tempfile.TemporaryDirectory(prefix='cdcy-constraints-') as temp:
                     local = Path(temp)/'input.step'; shutil.copyfile(source,local)
                     _,shape = read_pmi(local,with_shape=True)
-                    constrained = constrain(geometry,shape,raw,compound_holes=compound_enabled,edge_finishing=args.edge_finishing)
+                    constrained = constrain(geometry,shape,raw,compound_holes=compound_enabled,edge_finishing=args.edge_finishing,
+                                            extended_features=args.extended_features)
                 constrained['baseline_output_sha256'] = sha(item['baseline_file'])
                 constrained['constraints']['implementation_sha256'] = sha(ROOT/'code/aagnet/refine.py')
                 constrained['constraints']['geometry_validators_sha256']=sha(ROOT/'code/step_features.py')
@@ -170,11 +181,13 @@ def main():
                     constrained['constraints']['compound_implementation_sha256']=sha(ROOT/'code/aagnet/compound.py')
                 if args.edge_finishing:
                     constrained['constraints']['edge_finishing_implementation_sha256']=sha(ROOT/'code/aagnet/edge_finishing.py')
+                if args.extended_features:
+                    constrained['constraints']['extended_implementation_sha256']={name:sha(ROOT/'code/aagnet'/name) for name in ('bores.py','prismatic.py')}
                 production = read(ROOT/'data/output/batch/models'/(name+'.json'))
                 original_rows = compare(production,copy.deepcopy(raw),source)
                 rows = compare(production,constrained,source)
                 if compound_enabled:
-                    prior_file=previous/'models'/(name+('.compound.json' if args.edge_finishing else '.constrained.json'))
+                    prior_file=previous/'models'/(name+('.finishing.json' if args.extended_features else '.compound.json' if args.edge_finishing else '.constrained.json'))
                     prior=read(prior_file)
                     item.update(previous_file=str(prior_file),previous_comparison=compare(production,prior,source),
                         compound_comparison=compound_comparison(production,constrained))
@@ -186,7 +199,18 @@ def main():
                         current_passed={tuple(sorted(f['geometry_face_ids'])):f for f in constrained['features'] if f['status']=='geometry_checks_passed'}
                         item['previous_verified_groups_preserved']=all(ids in current_passed and f['class']==current_passed[ids]['class']
                             and all(current_passed[ids]['geometry'].get(k)==v for k,v in f['geometry'].items()) for ids,f in prior_passed.items())
-                        if not item['previous_verified_groups_preserved']:raise ValueError('Previously verified geometry changed')
+                        if not item['previous_verified_groups_preserved']:
+                            if not args.extended_features:raise ValueError('Previously verified geometry changed')
+                            item['previous_verified_groups_reassembled']=[{'old_face_ids':list(ids),'old_class':f['class'],
+                                'new_features':[{'id':p['id'],'class':p['class']} for p in current_passed.values()
+                                                if set(ids).issubset(p['geometry_face_ids'])]}
+                                for ids,f in prior_passed.items() if ids not in current_passed]
+                            if any(not r['new_features'] for r in item['previous_verified_groups_reassembled']):
+                                raise ValueError('Previously verified faces lost validation')
+                            for ids,f in prior_passed.items():
+                                if ids in current_passed and (f['class']!=current_passed[ids]['class'] or
+                                    any(current_passed[ids]['geometry'].get(k)!=v for k,v in f['geometry'].items())):
+                                    raise ValueError('Unchanged feature membership changed its type or dimensions')
                         if item['review_reduction']['previous_review_faces_absent_without_passing']:
                             raise ValueError('Review faces disappeared without geometric validation')
                 write(output/'models'/item['output_filename'],constrained)
@@ -238,6 +262,13 @@ def main():
             summary['finishing_prediction_counts']=dict(sum((Counter(m.get('finishing_prediction_counts',{})) for m in summary['models'] if m['state']=='success'),Counter()))
             reductions=[m['review_reduction'] for m in summary['models'] if m['state']=='success']
             summary['review_reduction']={k:sum(r[k] for r in reductions) for k in reductions[0] if k!='previous_review_faces_absent_without_passing'} if reductions else {}
+        if args.extended_features:
+            from aagnet.bores import BORE_TYPES
+            from aagnet.prismatic import PRISMATIC_TYPES
+            summary['extended_prediction_counts']=dict(Counter(f['class'] for m in summary['models'] if m['state']=='success'
+                for f in read(output/'models'/m['output_filename'])['features']
+                if f['status']=='geometry_checks_passed' and f.get('structure_type') in BORE_TYPES|PRISMATIC_TYPES))
+            summary['extended_reference_scope']='New classes have no complete independent real-part annotations. Constructed CAD regression is separate from this development-set comparison.'
         summary['protected_file_hashes'] = before
         summary['frozen_baseline_hashes'] = frozen
         summary['frozen_previous_hashes']=prior_hashes

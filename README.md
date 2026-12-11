@@ -12,9 +12,10 @@
 | 首轮10件人工校核 | 独立确认记录与生产JSON已关联；缺失公差为空 | `data/reviews/`、`data/output/batch/models/` |
 | 原始AAGNet与几何约束比较 | 原始预测、孔约束、复合孔、圆角倒角四阶段分别保留 | `work/runs/aagnet-*/current/` |
 | 最新圆角倒角试验 | 119组通过规则；41组普通复核+2组外圆用途待确认，总复核109→43 | `work/runs/aagnet-edge-finishing/current/report.html` |
+| 槽腔、台阶与复杂孔规则 | 新增直壁单层/多层型腔、完整阶梯/沉头/钻尖组合孔及贯通交叉孔；十件复核仍43项，尚未减少 | `work/runs/prismatic-complex-holes/current/report.html` |
 | 本次进度与整理日志 | 路线记录随代码上传，具体清理/验证/上传记录保留本地 | `docs/技术路线记录.md`、`work/runs/workspace-maintenance/current/maintenance.log` |
 
-最新十件规则结果的原始代码快照为 `dc3a81f`；随后进行公共函数归并与目录整理，保留原结果及其实现哈希，通过内存重算检查相同特征和尺寸。已有人工参考中的5个圆角、2个圆锥倒角均一致；另64个新通过结构缺少完整独立人工标注，尚需抽检和新样本验收。试验规则尚未成为生产批处理默认行为，也不代表整件全部特征已识别。
+上轮圆角倒角十件结果的原始代码快照为 `dc3a81f`；随后进行公共函数归并与目录整理，保留原结果及其实现哈希，通过内存重算检查相同特征和尺寸。已有人工参考中的5个圆角、2个圆锥倒角均一致；另64个新通过结构缺少完整独立人工标注，尚需抽检和新样本验收。新增槽腔/复杂孔规则本轮没有解消这十件的剩余候选。试验规则尚未成为生产批处理默认行为，也不代表整件全部特征已识别。
 
 ## 可复用代码索引
 
@@ -30,10 +31,14 @@
 | `code/aagnet/refine.py` | 内外朝向、同轴连通分组与规则调度 | 几何试验入口 `constrain(...)` |
 | `code/aagnet/compound.py` | 沉孔、开口沉孔、钻尖盲孔的几何组合 | 试验规则，人工答案不参与搜索 |
 | `code/aagnet/edge_finishing.py` | 圆角、平面/圆锥倒角识别与面片组合 | 试验规则，人工答案不参与搜索 |
+| `code/aagnet/prismatic.py` | 矩形通槽、口袋、开口台阶、多边形及多层直壁型腔 | 仅精确平面直壁挤出单元；曲面/圆角/倒角交互边界保留复核 |
+| `code/aagnet/bores.py` | 多级阶梯孔、阶梯孔加钻尖、完整沉头孔、交叉通孔组合 | 完整端部与名义空腔校验；盲支交叉孔和复杂裁剪保留复核 |
 | `code/aagnet/evaluate.py` | 原始预测评估、三维HTML比较报告 | 试验评估 |
 | `code/aagnet/constrained_evaluate.py` | 冻结输入上的十件规则比较及完整性检查 | 最新试验运行入口 |
 
 测试保留在 `code/test_*.py`，依赖分别维护于 `code/requirements.txt` 与 `code/aagnet/requirements.txt`。公共函数集中维护，不复制实验目录备份代码。GitHub保存代码、配置、进度及路线记录；原始STEP、生产JSON、人工确认、试验结果、交付包和本机环境按现有忽略规则保留本地，不能仅靠克隆仓库恢复这些数据。
+
+最新槽腔/复杂孔试验使用现有环境运行 `./.venv/Scripts/python.exe ./code/aagnet/constrained_evaluate.py --extended-features`，默认写入 `work/runs/prismatic-complex-holes/current/`，不覆盖生产或前四轮结果。也可通过 `constrain(..., extended_features=True)` 对已有几何与面映射后的预测调用，不读取人工答案；无网络候选的几何也会搜索。单侧L形台阶、两端开口槽可能有多个有效进入方向，保留方向和尺寸的备选解释，不强行指定加工深度。完整圆锥孔口只证明几何沉头形状，不证明紧固件用途。网页仍为只读检查入口。
 
 ## 运行说明
 

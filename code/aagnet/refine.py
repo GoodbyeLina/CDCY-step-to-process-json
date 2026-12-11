@@ -86,8 +86,10 @@ def compound_context(ids,records):
     return found
 
 
-def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
+def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,extended_features=False):
     """Use only source geometry and raw network outputs; never production features."""
+    compound_holes = compound_holes or extended_features
+    edge_finishing = edge_finishing or extended_features
     face_map = mapped(shape,TopAbs_FACE)
     mapping = unique_mapping({f['aagnet_face_index']:f['signature'] for f in raw['faces']},
         {i:signature(TopoDS.Face_s(face_map.FindKey(i))) for i in range(1,face_map.Extent()+1)})
@@ -126,10 +128,23 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
         return item
 
     cylinder_groups=components(inner,neighbors,lambda a,b:same_cylinder(records[a],records[b]))
+    extended_discovery=None
+    if extended_features and valid_solid:
+        from aagnet.bores import discover as discover_bores
+        found,extended_discovery=discover_bores(geometry,shape,cylinder_groups)
+        for candidate in found:
+            kind=candidate['type']
+            item=add(candidate['face_ids'],kind,'geometry_checks_passed',[],candidate['geometry'])
+            item.update(structure_type=kind,broad_class=kind,
+                        context_face_ids=candidate['context_face_ids'],component_roles=candidate['component_roles'],
+                        design_tolerances=None,tolerance_status='not_assessed_by_this_experiment')
+            for i in candidate['face_ids']:
+                predicted[i].update(predicted_class=kind,structure_type=kind,
+                    decision_source='geometry_verified_extended_bore',decision_score=None)
     discovery=None
     if compound_holes and valid_solid:
         from aagnet.compound import discover
-        found,discovery=discover(geometry,shape,cylinder_groups)
+        found,discovery=discover(geometry,shape,[g for g in cylinder_groups if not set(g)&consumed])
         for candidate in found:
             kind=candidate['type']; broad='blind_hole' if kind=='drill_point_blind_hole' else kind
             item=add(candidate['face_ids'],kind,'geometry_checks_passed',[],candidate['geometry'])
@@ -141,6 +156,19 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
                 predicted[i]['structure_type']=kind
                 predicted[i]['decision_source']='geometry_verified_compound_hole'
                 predicted[i]['decision_score']=None
+    prismatic_discovery=None
+    if extended_features and valid_solid:
+        from aagnet.prismatic import discover as discover_prismatic
+        found,prismatic_discovery=discover_prismatic(geometry,shape,consumed)
+        for candidate in found:
+            kind=candidate['type']
+            item=add(candidate['face_ids'],kind,'geometry_checks_passed',[],candidate['geometry'])
+            item.update(structure_type=kind,broad_class=kind,
+                        context_face_ids=candidate['context_face_ids'],component_roles=candidate['component_roles'],
+                        design_tolerances=None,tolerance_status='not_assessed_by_this_experiment')
+            for i in candidate['face_ids']:
+                predicted[i].update(predicted_class=kind,structure_type=kind,
+                    decision_source='geometry_verified_prismatic_cell',decision_score=None)
     finishing_discovery=None
     if edge_finishing and valid_solid:
         from aagnet.edge_finishing import discover as discover_finishing
@@ -226,7 +254,9 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
             f['material_side_evidence'] = sides[i]
     return {'schema':'cdcy.aagnet-constrained.v1','source_filename':raw['source_filename'],
             'source_sha256':raw['source_sha256'],'engine':copy.deepcopy(raw['engine']),
-            'constraints':{'version':3 if edge_finishing else 2 if compound_holes else 1,'review_labels_used':False,
+            'constraints':{'version':4 if extended_features else 3 if edge_finishing else 2 if compound_holes else 1,'review_labels_used':False,
+                'extended_features_enabled':extended_features,'extended_bore_discovery':extended_discovery,
+                'prismatic_discovery':prismatic_discovery,
                 'compound_holes_enabled':compound_holes,'compound_discovery':discovery,
                 'edge_finishing_enabled':edge_finishing,'edge_finishing_discovery':finishing_discovery,
                 'rules':['coaxial_equal_radius_connected_cylinder_walls','trimmed_face_radial_material_probes',
@@ -234,7 +264,9 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False):
                         (['compound_shoulder_and_conical_bottom_discovery','nominal_compound_void_volume_check',
                           'overlapping_hypotheses_abstention'] if compound_holes else ['compound_step_abstention'])+
                         (['two_support_g1_cylindrical_fillets','bounded_two_plane_bevel_with_support_scale_gate',
-                          'coaxial_conical_bevel_with_planar_rim','oriented_surface_material_probes'] if edge_finishing else []),
+                          'coaxial_conical_bevel_with_planar_rim','oriented_surface_material_probes'] if edge_finishing else [])+
+                        (['whole_stepped_bore_end_conditions','full_frustum_countersunk_mouth',
+                          'crossing_bore_wall_boolean_coverage','exact_floor_prism_void_and_rim_checks'] if extended_features else []),
                 'semantic_limit':'Geometric structure checks only; no inferred machining history, design tolerances or automatic human confirmation.'},
             'faces':[predicted[i] for i in sorted(predicted)],'features':features,
             'graph_edges':copy.deepcopy(raw['graph_edges']),'actions':actions,
