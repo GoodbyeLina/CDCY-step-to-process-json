@@ -86,8 +86,10 @@ def compound_context(ids,records):
     return found
 
 
-def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,extended_features=False):
+def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,extended_features=False,
+              outer_profiles=False):
     """Use only source geometry and raw network outputs; never production features."""
+    extended_features = extended_features or outer_profiles
     compound_holes = compound_holes or extended_features
     edge_finishing = edge_finishing or extended_features
     face_map = mapped(shape,TopAbs_FACE)
@@ -185,12 +187,23 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,exten
                 predicted[i]['structure_type']=kind
                 predicted[i]['decision_source']='geometry_verified_edge_finishing'
                 predicted[i]['decision_score']=None
+    profile = None
+    profile_check = {'accepted': False, 'reason': 'Requires a single valid solid'}
+    if outer_profiles and valid_solid:
+        from aagnet.outer_profile import discover as discover_profile
+        profile, profile_check = discover_profile(geometry, shape, consumed)
+        if profile:
+            # Concave exterior arcs can pass the inner-material test for a
+            # cylinder. Reserve only verified exterior walls, never inner rims.
+            consumed.update(profile['face_ids'])
     for group in cylinder_groups:
         if set(group)&consumed:
             if not set(group).issubset(consumed):
                 raise ValueError('Compound discovery only partly consumed a cylindrical wall group')
             continue
-        if not set(group)&claimed:
+        # A verified plate's remaining inner walls may define a closed hole
+        # even if the network assigned the entire part to stock.
+        if not profile and not set(group)&claimed:
             continue
         measured = cylindrical_feature(group,geometry,shape,True)
         context = compound_context(group,records)
@@ -207,10 +220,15 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,exten
                     issues.append('blind_bottom_not_an_exclusive_complete_disk')
             if checked:
                 owned.extend(measured['support_face_ids'])
-        votes = Counter(predicted[i]['model_predicted_class'] for i in group if predicted[i]['model_predicted_class'] in HOLE_CLASSES)
-        label = votes.most_common(1)[0][0] if votes else next(p['class'] for p in proposals if p['class'] in HOLE_CLASSES and p['ids'] & set(group))
         if checked:
             label = 'through_hole' if measured['type']=='through_hole' else 'blind_hole'
+        elif set(group)&claimed:
+            votes = Counter(predicted[i]['model_predicted_class'] for i in group
+                            if predicted[i]['model_predicted_class'] in HOLE_CLASSES)
+            label = votes.most_common(1)[0][0] if votes else next(
+                p['class'] for p in proposals if p['class'] in HOLE_CLASSES and p['ids'] & set(group))
+        else:
+            continue
         if context:
             issues.append('coaxial_diameter_step_requires_compound_feature_review')
         add(owned,label,'geometry_checks_passed' if checked else 'needs_review',issues,
@@ -220,6 +238,16 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,exten
             predicted[i]['predicted_class'] = label
             predicted[i]['decision_source'] = 'geometry_checked_hole' if checked else 'geometry_grouped_neural_hypothesis'
             predicted[i]['decision_score'] = None
+    if profile:
+        kind = 'outer_profile'
+        item = add(profile['face_ids'], kind, 'geometry_checks_passed', [], profile['geometry'])
+        item.update(structure_type=kind, broad_class=kind,
+                    context_face_ids=profile['context_face_ids'],
+                    component_roles={'walls': profile['face_ids']},
+                    design_tolerances=None, tolerance_status='not_assessed_by_this_experiment')
+        for i in profile['face_ids']:
+            predicted[i].update(predicted_class=kind, structure_type=kind,
+                                decision_source='geometry_verified_outer_profile', decision_score=None)
     for group in components(outer_claimed-consumed,neighbors,lambda a,b:same_cylinder(records[a],records[b])):
         add(group,'external_cylinder','hole_label_rejected',['outer_material_side_disagrees_with_hole'],
             {'semantic_limit':'External cylinder only; flange/shaft/fillet manufacturing meaning remains unconfirmed.'})
@@ -254,7 +282,8 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,exten
             f['material_side_evidence'] = sides[i]
     return {'schema':'cdcy.aagnet-constrained.v1','source_filename':raw['source_filename'],
             'source_sha256':raw['source_sha256'],'engine':copy.deepcopy(raw['engine']),
-            'constraints':{'version':4 if extended_features else 3 if edge_finishing else 2 if compound_holes else 1,'review_labels_used':False,
+            'constraints':{'version':5 if outer_profiles else 4 if extended_features else 3 if edge_finishing else 2 if compound_holes else 1,'review_labels_used':False,
+                **({'outer_profile_discovery':profile_check} if outer_profiles else {}),
                 'extended_features_enabled':extended_features,'extended_bore_discovery':extended_discovery,
                 'prismatic_discovery':prismatic_discovery,
                 'compound_holes_enabled':compound_holes,'compound_discovery':discovery,
@@ -266,7 +295,8 @@ def constrain(geometry,shape,raw,compound_holes=False,edge_finishing=False,exten
                         (['two_support_g1_cylindrical_fillets','bounded_two_plane_bevel_with_support_scale_gate',
                           'coaxial_conical_bevel_with_planar_rim','oriented_surface_material_probes'] if edge_finishing else [])+
                         (['whole_stepped_bore_end_conditions','full_frustum_countersunk_mouth',
-                          'crossing_bore_wall_boolean_coverage','exact_floor_prism_void_and_rim_checks'] if extended_features else []),
+                          'crossing_bore_wall_boolean_coverage','exact_floor_prism_void_and_rim_checks'] if extended_features else [])+
+                        (['paired_plate_rims_and_full_axial_walls'] if outer_profiles else []),
                 'semantic_limit':'Geometric structure checks only; no inferred machining history, design tolerances or automatic human confirmation.'},
             'faces':[predicted[i] for i in sorted(predicted)],'features':features,
             'graph_edges':copy.deepcopy(raw['graph_edges']),'actions':actions,

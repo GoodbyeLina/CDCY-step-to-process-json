@@ -106,6 +106,22 @@ def score_rows(rows,status):
     return metrics([r for r in rows if r['reference_status']==status])
 
 
+def run_frozen(source, raw, **options):
+    """Rebuild geometry without loading production features or review labels."""
+    if sha(source) != raw['source_sha256']:
+        raise ValueError('Frozen prediction belongs to changed source')
+    geometry = extract(source, auto_review=False)
+    if 'manufacturing' in geometry:
+        raise ValueError('Geometry constraint input unexpectedly contains reference features')
+    with tempfile.TemporaryDirectory(prefix='cdcy-constraints-') as temp:
+        local = Path(temp)/'input.step'
+        shutil.copyfile(source, local)
+        if sha(local) != geometry['source']['sha256'] or sha(local) != raw['source_sha256']:
+            raise ValueError('STEP changed during extraction')
+        _, shape = read_pmi(local, with_shape=True)
+        return constrain(geometry, shape, raw, **options)
+
+
 def main():
     for stream in (sys.stdout,sys.stderr):
         stream.reconfigure(encoding='utf-8',errors='replace')
@@ -115,7 +131,25 @@ def main():
     parser.add_argument('--compound-holes',action='store_true',help='Discover and validate stepped and conical-bottom holes')
     parser.add_argument('--edge-finishing',action='store_true',help='Enable compound holes plus analytic fillet/chamfer discovery')
     parser.add_argument('--extended-features',action='store_true',help='Enable whole complex bores and straight-wall prismatic cavity rules')
+    parser.add_argument('--outer-profiles', action='store_true',
+                        help='Single STEP: apply extended rules plus uniform plate outer profiles')
+    parser.add_argument('--step', type=Path)
+    parser.add_argument('--prediction', type=Path, help='Frozen raw .aagnet.json for --step')
     args = parser.parse_args(); baseline = args.baseline.resolve()
+    if args.outer_profiles or args.step or args.prediction:
+        if not (args.outer_profiles and args.step and args.prediction):
+            parser.error('Provide --outer-profiles, --step and --prediction together')
+        directory = (args.output or ROOT/'work/runs/plate-outer-profile/current').resolve()
+        dest = (directory/(args.step.stem+'.profile.json')).resolve()
+        if not dest.is_relative_to(ROOT/'work') or dest in {args.step.resolve(),args.prediction.resolve()}:
+            parser.error('Use a separate output in work/')
+        raw = read(args.prediction)
+        if raw.get('schema') != 'cdcy.aagnet-experiment.v1':
+            parser.error('Expected a raw AAGNet prediction')
+        prediction = run_frozen(args.step, raw, outer_profiles=True)
+        write(dest, prediction)
+        print(dest, dict(Counter(f['status'] for f in prediction['features'])))
+        return 0
     args.edge_finishing = args.edge_finishing or args.extended_features
     compound_enabled=args.compound_holes or args.edge_finishing
     geometry_previous=ROOT/'work/runs/aagnet-geometry-constraints/current'
@@ -162,18 +196,9 @@ def main():
             try:
                 source = ROOT/'data/raw/2026/7-1'/name
                 raw = read(item['baseline_file'])
-                if sha(source)!=raw['source_sha256']:
-                    raise ValueError('Frozen prediction belongs to changed source')
-                # This stage receives a fresh geometry-only extraction. Production
-                # manufacturing features and confirmations enter only AFTER it ends.
-                geometry = extract(source,auto_review=False)
-                if 'manufacturing' in geometry:
-                    raise ValueError('Geometry constraint input unexpectedly contains reference features')
-                with tempfile.TemporaryDirectory(prefix='cdcy-constraints-') as temp:
-                    local = Path(temp)/'input.step'; shutil.copyfile(source,local)
-                    _,shape = read_pmi(local,with_shape=True)
-                    constrained = constrain(geometry,shape,raw,compound_holes=compound_enabled,edge_finishing=args.edge_finishing,
-                                            extended_features=args.extended_features)
+                constrained = run_frozen(source, raw, compound_holes=compound_enabled,
+                                         edge_finishing=args.edge_finishing,
+                                         extended_features=args.extended_features)
                 constrained['baseline_output_sha256'] = sha(item['baseline_file'])
                 constrained['constraints']['implementation_sha256'] = sha(ROOT/'code/aagnet/refine.py')
                 constrained['constraints']['geometry_validators_sha256']=sha(ROOT/'code/step_features.py')

@@ -208,4 +208,98 @@ class ExtendedFeatureTests(unittest.TestCase):
             self.assertAlmostEqual(fs[0]['geometry'][key],6 if kind=='rectangular_pocket' else 20)
 
 
+class PlateProfileTests(unittest.TestCase):
+    fixture = fixtures.GeometryConstraintTests.fixture
+    cut_hole = fixtures.GeometryConstraintTests.cut_hole
+    cut_box = ExtendedFeatureTests.cut_box
+
+    def plate(self):
+        return BRepPrimAPI_MakeBox(40, 30, 3).Shape()
+
+    def process(self, solid, *, all_stock=False):
+        data, shape, raw = self.fixture(solid)
+        data['manufacturing'] = {'features': 'reference labels must not be used'}
+        if all_stock:
+            raw['features'] = []
+            for face in raw['faces']:
+                face['predicted_class'] = 'stock'
+        saved = copy.deepcopy(raw)
+        result = constrain(data, shape, raw, outer_profiles=True)
+        self.assertEqual(raw, saved)
+        owned = [i for f in result['features'] for i in f['geometry_face_ids']]
+        self.assertEqual(len(owned), len(set(owned)))
+        return result['features']
+
+    def test_concave_outer_arc_and_inner_hole_are_separate(self):
+        part = self.cut_hole(self.plate(), 20, 0, -1, 5, 5)
+        part = self.cut_hole(part, 10, 15, -1, 2, 5)
+        features = self.process(part)
+        self.assertEqual([f['class'] for f in features], ['through_hole', 'outer_profile'])
+        hole, profile = features
+        self.assertAlmostEqual(hole['geometry']['diameter_mm'], 4)
+        self.assertEqual(profile['source_proposal_ids'], ['P0001'])
+        self.assertEqual(len(profile['context_face_ids']), 2)
+        self.assertTrue(all(f['status'] == 'geometry_checks_passed' for f in features))
+        g = profile['geometry']
+        self.assertEqual(g['inner_loop_count'], 1)
+        self.assertEqual(set(g['ordered_wall_face_ids']), set(profile['geometry_face_ids']))
+        self.assertEqual(len(g['ordered_rim_edge_ids']), len(profile['geometry_face_ids']))
+        self.assertAlmostEqual(g['perimeter_mm'], 130 + 5*math.pi)
+        self.assertAlmostEqual(g['thickness_mm'], 3)
+        self.assertEqual(g['segment_counts']['Line'], 5)
+
+    def test_rotated_plate_no_neural_seeds(self):
+        t = gp_Trsf()
+        t.SetRotation(gp_Ax1(gp_Pnt(0,0,0), gp_Dir(1,2,3)), 0.73)
+        t.SetTranslationPart(gp_Vec(17,-26,9))
+        features = self.process(BRepBuilderAPI_Transform(self.plate(), t, True).Shape(), all_stock=True)
+        self.assertEqual([f['class'] for f in features], ['outer_profile'])
+        self.assertAlmostEqual(features[0]['geometry']['perimeter_mm'], 140)
+        self.assertAlmostEqual(features[0]['geometry']['thickness_mm'], 3)
+
+    def test_through_slot_keeps_its_inner_loop(self):
+        part = self.cut_box(self.plate(), (10,10,-1), (12,6,5))
+        features = self.process(part)
+        self.assertCountEqual([f['class'] for f in features], ['rectangular_through_slot','outer_profile'])
+        self.assertTrue(all(len(f['geometry_face_ids']) == 4 for f in features))
+
+    def test_plate_inner_loops_without_hole_predictions(self):
+        part = self.plate()
+        for x in (9, 30):
+            part = self.cut_hole(part, x, 15, -1, 2, 5)
+        features = self.process(part, all_stock=True)
+        self.assertCountEqual([f['class'] for f in features],
+                              ['through_hole', 'through_hole', 'outer_profile'])
+        profile = next(f for f in features if f['class']=='outer_profile')
+        self.assertEqual(profile['geometry']['inner_loop_count'], 2)
+        self.assertAlmostEqual(profile['geometry']['perimeter_mm'], 140)
+        self.assertTrue(all(not f['source_proposal_ids'] for f in features))
+
+    def test_open_slot_ownership_prevents_outer_merge(self):
+        part = self.cut_box(self.plate(), (10,12,-1), (12,20,5))
+        kinds = [f['class'] for f in self.process(part)]
+        self.assertIn('rectangular_through_slot', kinds)
+        self.assertNotIn('outer_profile', kinds)
+
+    def test_abstain_on_ambiguous_or_interrupted_plate(self):
+        for label, part in [
+            ('cube', BRepPrimAPI_MakeBox(20,20,20).Shape()),
+            ('pocket', self.cut_box(self.plate(), (5,8,1), (8,12,4))),
+            ('step', self.cut_box(self.plate(), (-1,-1,1), (12,32,4))),
+            ('blind', self.cut_hole(self.plate(), 20,15,1,4,4)),
+            ('split', self.cut_box(self.plate(), (10,-1,-1), (8,32,5))),
+            ('cross', BRepAlgoAPI_Cut(self.plate(), BRepPrimAPI_MakeCylinder(
+                gp_Ax2(gp_Pnt(-1,15,1.5), gp_Dir(1,0,0)), 0.7, 42).Shape()).Shape())
+        ]:
+            with self.subTest(label=label):
+                self.assertFalse(any(f['class']=='outer_profile' for f in self.process(part)))
+
+    def test_previous_mode_stays_opt_in(self):
+        data, shape, raw = self.fixture(self.plate())
+        old = constrain(data, shape, raw, extended_features=True)
+        self.assertEqual(old['constraints']['version'], 4)
+        self.assertNotIn('outer_profile_discovery', old['constraints'])
+        self.assertFalse(any(f['class']=='outer_profile' for f in old['features']))
+
+
 if __name__=='__main__':unittest.main()
