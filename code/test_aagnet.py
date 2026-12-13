@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import numpy as np
 from aagnet.common import unique_mapping
-from aagnet.evaluate import metrics,CLASS_MAP
+from aagnet.evaluate import metrics,CLASS_MAP,viewer_groups,review_panel
 from aagnet.infer import proposals_from_logits
 from aagnet.refine import constrain,cylindrical_side,same_cylinder
 from aagnet.constrained_evaluate import compound_comparison,compound_metrics,finishing_comparison,review_reduction
@@ -26,6 +26,21 @@ from OCP.TopAbs import TopAbs_EDGE
 
 
 class AAGNetEvaluationTests(unittest.TestCase):
+    def test_review_groups_preserve_table_indices_and_stages(self):
+        model={'comparison':[{'reference_id':'F01','reference_type':'through_hole','geometry_face_ids':[4]}]}
+        original={'features':[{'id':'P01','class':'through_hole','geometry_face_ids':[4,5]}]}
+        current={'features':[{'id':'C01','class':'through_hole','geometry_face_ids':[4],
+                              'status':'needs_review','issues':['end_ring_not_complete']}]}
+        groups=viewer_groups(model,current,original,current)
+        self.assertEqual([g['stage'] for g in groups],['reference','current','raw','previous'])
+        self.assertEqual(groups[1]['issues'],['端部圆周不完整'])
+        self.assertEqual(groups[2]['faces'],[4,5])
+        self.assertEqual(groups[2]['status'],'raw_neural_prediction')
+        self.assertEqual(review_panel(1,True,True).count('<canvas'),2)
+        single=review_panel(0,False,False)
+        self.assertEqual(single.count('<canvas'),1)
+        self.assertNotIn('几何约束修正',single)
+
     def test_mapping_uses_geometry_not_index(self):
         predicted={0:{'kind':'Cylinder:TopAbs_REVERSED','values':[20.,1.,2.]},
                    1:{'kind':'Plane:TopAbs_FORWARD','values':[30.,3.,4.]}}

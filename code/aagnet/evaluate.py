@@ -56,6 +56,10 @@ TYPE_ZH.update(rectangular_pocket='矩形口袋',rectangular_through_slot='矩�
     multi_step_through_hole='多级阶梯通孔',multi_step_flat_bottom_blind_hole='多级平底盲孔',
     stepped_drill_point_blind_hole='阶梯孔与钻尖盲孔组合',countersunk_through_hole='锥形沉头通孔',
     countersunk_blind_hole='锥形沉头盲孔',intersecting_hole_network='交叉通孔组合')
+TYPE_ZH.update(outer_profile='外轮廓', through_hole='贯通孔', blind_hole='盲孔',
+               unresolved_hole_candidate='未定孔候选', external_cylinder='外圆柱面',
+               triangular_through_slot='三角形通槽', circular_through_slot='圆形通槽',
+               chamfer='倒角', round='圆角', stock='毛坯面')
 STATUS_ZH = {'geometry_checks_passed':'几何检查通过（试验）','needs_review':'待人工复核',
              'hole_label_rejected':'孔标签已拒绝，外圆用途待复核','raw_neural_prediction':'原始网络建议'}
 REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验证该非孔特征',
@@ -156,12 +160,75 @@ def metrics(rows):
             'interpretation':'Agreement/recall on known partial references only; not whole-part accuracy or precision.'}
 
 
+def viewer_groups(model, prediction, baseline, previous):
+    # Preserve the numeric group offsets used by the comparison tables.
+    groups = [dict(stage='reference', id=r['reference_id'], status='reference',
+                   name=TYPE_ZH.get(r['reference_type'], r['reference_type']),
+                   faces=r['geometry_face_ids']) for r in model['comparison']]
+    for stage, result in [('current', prediction), ('raw', baseline), ('previous', previous)]:
+        if result:
+            for feature in result['features']:
+                groups.append(dict(stage=stage, id=feature['id'],
+                                   status=feature.get('status', 'raw_neural_prediction'),
+                                   name=TYPE_ZH.get(feature['class'], feature['class']),
+                                   faces=feature['geometry_face_ids'],
+                                   issues=[REASON_ZH.get(k,k) for k in feature.get('issues', [])]))
+    return groups
+
+
+def review_panel(index, compare_stages, previous):
+    original = ('<div class="pane"><h3 class="heading">AAGNet 原始预测</h3>'
+                '<canvas aria-label="原始预测"></canvas><div class="legend"></div></div>'
+                if compare_stages else '')
+    title = '几何约束修正' if compare_stages else 'AAGNet 原始预测'
+    status = '<option value="status">按验证状态</option>' if compare_stages else ''
+    prev = '<option value="previous">上一轮面类别</option>' if previous else ''
+    return f"""
+    <div class="review" id="review{index}">
+      <section class="box">
+        <div class="bar">
+          <select aria-label="着色和面组" class="groups" data-index="{index}">
+            {status}<option value="">当前面类别</option>{prev}
+          </select>
+          <button class="primary locate">定位放大</button><button class="solo">仅看选中</button>
+          <button class="front">正视</button><button class="reset">重置视角</button>
+        </div>
+        <div class="viewer">{original}
+          <div class="pane"><h3 class="heading">{title}</h3>
+            <canvas id="view{index}" aria-label="{title}"></canvas>
+            <div class="legend" id="legend{index}"></div>
+          </div>
+        </div>
+        <div class="foot">拖动旋转 · 滚轮缩放 · Shift + 拖动平移 · 点击面查看标签 · 浅色高亮表示遮挡</div>
+        <div class="pick" id="pick{index}" aria-live="polite"></div>
+      </section>
+      <aside class="box"><h3>特征列表</h3>
+        <div class="tabs"></div><input type="search" aria-label="查找特征" placeholder="查编号或类别">
+        <div class="list"></div>
+        <div class="nav"><button class="prev">← 上一组</button><span></span><button class="next">下一组 →</button></div>
+      </aside>
+    </div>"""
+
+
 def report(summary,path):
     esc = lambda v:html.escape(str(v))
     manual = summary['human_reference_metrics']; auto = summary['automatic_reference_metrics']
-    content = ['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>AAGNet 十模型试验</title>',
-        '<style>body{font:16px/1.65 "Microsoft YaHei",sans-serif;max-width:1300px;margin:32px auto;padding:0 24px;color:#202932;background:#fafafa}table{border-collapse:collapse;width:100%;font-size:14px;margin:12px 0 30px}th,td{border:1px solid #d6dce2;padding:9px;text-align:left;vertical-align:top}th{background:#e8eff6}.ok{color:#137333}.bad{color:#b3261e}.note{background:#fff3d8;padding:16px}summary{cursor:pointer;font-weight:bold}a{color:#145da0}</style>',
-        '<h1>'+esc(summary.get('title','AAGNet · MFInstSeg 预训练模型：首轮十零件试验'))+'</h1>',
+    css = Path(__file__).with_name('feature_review.css').read_text(encoding='utf-8')
+    js = Path(__file__).with_name('feature_review.js').read_text(encoding='utf-8')
+    title = esc(summary.get('title', 'AAGNet · MFInstSeg 特征复核'))
+    counts = summary.get('constraint_status_counts', {})
+    stats = [f'<span>成功处理 <b>{summary["successful_models"]}/{len(summary["models"])}</b> 件</span>']
+    for key, label, style in [('needs_review','待复核','pending'),
+                              ('geometry_checks_passed','几何通过','passed'),
+                              ('hole_label_rejected','否决孔标签','bad')]:
+        if counts:
+            stats.append(f'<span class="{style}">{label} <b>{counts.get(key,0)}</b> 组</span>')
+    content = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        f'<title>{title}</title><style>{css}</style></head><body>',
+        '<header><div class="wide"><svg viewBox="0 0 34 38" fill="none" stroke-linejoin="round" stroke-width="1.9"><path d="M17 2 32 10.5 17 19 2 10.5Z" fill="#3777dd" stroke="#92c6ff"/><path d="M2 10.5v17L17 36V19Z" fill="#24528c" stroke="#92c6ff"/><path d="M17 19v17l15-8.5v-17Z" fill="#153762" stroke="#92c6ff"/><path d="m9.5 6.3 15 8.5v17" stroke="#fff"/></svg>',
+        f'<h1>{title}</h1></div></header><main class="wide">',
+        '<div class="stats">'+''.join(stats)+'</div><details><summary>评估范围与参考对比</summary>',
         '<p class="note">独立试验，不覆盖生产 JSON。人工参考只覆盖已确认特征，并非整件完整标注。孔径、深度、公差不由本网络预测；分数是未经校准的模型输出。特征类别只作大类映射；无直接类别的结构不计入正确率。没有完整真值，不能计算全零件准确率或新增预测的精确率。</p>',
         f'<p>成功 {summary["successful_models"]}/{len(summary["models"])} 件；原模型、人工确认和生产 JSON 完整性：{esc(summary["production_integrity"])}</p>',
         '<p><b>编号说明：</b>F0001 = 原提取结果中的特征编号（参考）；P0001 = AAGNet 原始预测面组；C0001 = 几何约束后的候选/验证面组。字母表示结果来源，不表示特征种类、置信度或确认状态。数字仅为该零件、该次结果内的序号，重跑后可能变化；F0001、P0001、C0001 不保证对应。定位实体请使用模型名 + Situs 面号，确认状态看 status。</p>',
@@ -215,7 +282,7 @@ def report(summary,path):
         before=summary['previous_constraint_status_counts'];after=summary['constraint_status_counts']
         preserve_text='上一轮已验证面仍须通过本轮校验；如重组为完整结构，单独记录重组关系。' if summary.get('extended_features_enabled') else '上一轮全部已通过的孔面组及尺寸保持不变。'
         content.append(f'<p>上一轮 → 本轮：通过几何检查的特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。{preserve_text}</p>' if summary.get('edge_finishing_enabled') else f'<p>上一轮 → 本轮：通过几何检查的孔特征 {before.get("geometry_checks_passed",0)} → {after.get("geometry_checks_passed",0)}；待复核面组 {before.get("needs_review",0)} → {after.get("needs_review",0)}。</p>')
-    content.append('<h2>逐零件结果</h2><p>拖动模型旋转，滚轮缩放。下拉框可切换原始/约束后类别或选中某个参考/预测面组。黄色表示所选组；模型着色仅供显示，未修改原 STEP。</p>')
+    content.append('</details><h2>逐零件复核</h2>')
     viewer_data = []
     for model_index,model in enumerate(summary['models']):
         content.append(f'<details open><summary>{esc(model["source_filename"])}</summary>')
@@ -232,14 +299,8 @@ def report(summary,path):
             'previous_face_classes':{f['geometry_face_id']:f['predicted_class'] for f in (previous_prediction or prediction)['faces']},
             'face_situs':{f['geometry_face_id']:f['analysis_situs_face_id'] for f in prediction['faces']},
             'face_statuses':{f['geometry_face_id']:statuses.get(f['geometry_face_id'],'not_grouped') for f in prediction['faces']},
-            'groups':[{'label':f'参考 {r["reference_id"]} {TYPE_ZH.get(r["reference_type"],r["reference_type"])}',
-                       'faces':r['geometry_face_ids']} for r in model['comparison']]+
-                     [{'label':f'当前 {p["id"]} {p["class"]} · {STATUS_ZH.get(p.get("status"),p.get("status","原始预测"))}','faces':p['geometry_face_ids']} for p in prediction['features']]+
-                     ([{'label':f'原始 AI {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in baseline_prediction['features']] if baseline_prediction else [])+
-                     ([{'label':f'上一轮 {p["id"]} {p["class"]}','faces':p['geometry_face_ids']} for p in previous_prediction['features']] if previous_prediction else [])})
-        previous_option=f'<option value="previous">{esc(summary.get("previous_stage_label","上一轮几何约束"))}面类别着色</option>' if previous_prediction else ''
-        status_option='<option value="status" selected>验证状态：绿色通过 / 橙色待复核 / 紫色孔标签已拒绝 / 灰色未分组</option>' if summary.get('edge_finishing_enabled') else ''
-        content.append(f'<select class="groups" data-index="{model_index}">{status_option}<option value="">当前面类别着色</option><option value="raw">原始 AI 面类别着色</option>{previous_option}</select><div style="display:flex;gap:20px;flex-wrap:wrap"><canvas id="view{model_index}" width="760" height="380" style="max-width:100%;background:#e9edf2;border-radius:12px;touch-action:none"></canvas><div id="legend{model_index}" style="font-size:13px"></div></div><p id="pick{model_index}">点击面可查看 Situs 面号、状态和预测类别。几何修正没有神经网络分数，显示为 —。</p>')
+            'groups':viewer_groups(model, prediction, baseline_prediction, previous_prediction)})
+        content.append(review_panel(model_index, bool(baseline_prediction), bool(previous_prediction)))
         content.append('<table><tr><th>参考特征</th><th>来源</th><th>Situs 面号</th><th>参考大类</th><th>逐面当前类别：面号 / 类别 / 神经分数</th><th>原始分组及类别</th><th>当前分组、类别与复核状态</th></tr>')
         baseline_rows={r['reference_id']:r for r in model.get('baseline_comparison',model['comparison'])}
         for r in model['comparison']:
@@ -323,36 +384,8 @@ def report(summary,path):
             content.append('</table></details>')
         content.append('</details>')
     content.append('<script type="application/json" id="viewer-data">'+json.dumps(viewer_data,ensure_ascii=False).replace('<','\\u003c')+'</script>')
-    content.append(r'''<script>
-const palette=['#d28548','#4393c3','#8e63b7','#d45d72','#429d78','#b59135','#5872c1','#c05b9b','#6b9e45','#c27b43','#6e74a7','#ac8a59','#1a9f9a','#a66cbd','#bf6b68','#5a93ab','#d79a35','#a76c3a','#5980bd','#ba5590','#75a24c','#cf7152','#6f8f72','#8a65cb','#b4bec8'];
-const classes=['chamfer','through_hole','triangular_passage','rectangular_passage','6sides_passage','triangular_through_slot','rectangular_through_slot','circular_through_slot','rectangular_through_step','2sides_through_step','slanted_through_step','Oring','blind_hole','triangular_pocket','rectangular_pocket','6sides_pocket','circular_end_pocket','rectangular_blind_slot','v_circular_end_blind_slot','h_circular_end_blind_slot','triangular_blind_step','circular_blind_step','rectangular_blind_step','round','stock'];
-classes.push('external_cylinder','unresolved_hole_candidate');palette.push('#e68b32','#c64e63');
-classes.push('counterbore','open_counterbore','drill_point_blind_hole');palette.push('#1b9d9b','#5965d9','#a050b2');
-classes.push('geometry_checks_passed','needs_review','hole_label_rejected','not_grouped');palette.push('#249b79','#e89d26','#b56dd8','#b4bec8');
-const statusNames={geometry_checks_passed:'几何检查通过',needs_review:'待复核',hole_label_rejected:'孔标签已拒绝',not_grouped:'未分组',raw_neural_prediction:'原始网络建议'};
-const records=JSON.parse(document.querySelector('#viewer-data').textContent);
-document.querySelectorAll('.group-pick').forEach(b=>b.addEventListener('click',()=>{let s=document.querySelector('select[data-index="'+b.dataset.viewer+'"]');s.value=b.dataset.group;s.dispatchEvent(new Event('change'));s.scrollIntoView({behavior:'smooth',block:'center'})}));
-for(const d of records){
- const c=document.querySelector('#view'+d.index),ctx=c.getContext('2d'),sel=document.querySelector('select[data-index="'+d.index+'"]');
- d.groups.forEach((g,i)=>{let o=document.createElement('option');o.value=i;o.textContent=g.label;sel.appendChild(o)});
- let legendMode=null;
- function legend(active,selected){if(legendMode===sel.value)return;legendMode=sel.value;const box=document.querySelector('#legend'+d.index);box.replaceChildren();const entries=selected?[['所选面组','#f7bf35'],['其他面','#b6c0ca']]:[...new Set(Object.values(active))].map(n=>[statusNames[n]||n,palette[classes.indexOf(n)]||'#b4bec8']);for(const [name,color] of entries){let p=document.createElement('div'),sw=document.createElement('span');sw.style.cssText='display:inline-block;width:14px;height:14px;margin-right:6px;background:'+color;p.appendChild(sw);p.appendChild(document.createTextNode(name));box.appendChild(p)}}
- let pts=d.mesh.flatMap(f=>f.vertices),lo=[0,1,2].map(i=>Math.min(...pts.map(p=>p[i]))),hi=[0,1,2].map(i=>Math.max(...pts.map(p=>p[i]))),center=lo.map((v,i)=>(v+hi[i])/2),extent=Math.max(...hi.map((v,i)=>v-lo[i]));
- let yaw=-.65,pitch=.6,zoom=1,drag=null,moved=false,drawn=[];
- const project=p=>{let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2],xx=x*Math.cos(yaw)-y*Math.sin(yaw),yy=x*Math.sin(yaw)+y*Math.cos(yaw),depth=yy*Math.cos(pitch)+z*Math.sin(pitch),height=z*Math.cos(pitch)-yy*Math.sin(pitch),s=290/extent*zoom;return [c.width/2+xx*s,c.height/2-height*s,depth]};
- function draw(){ctx.clearRect(0,0,c.width,c.height);let triangles=[],selected=['','raw','previous','status'].includes(sel.value)?null:new Set(d.groups[Number(sel.value)].faces),activeClasses=sel.value==='status'?d.face_statuses:sel.value==='raw'?d.raw_face_classes:sel.value==='previous'?d.previous_face_classes:d.face_classes;
- legend(activeClasses,selected);
- for(const f of d.mesh){let v=f.vertices.map(project),color=selected?(selected.has(f.geometry_face_id)?'#f7bf35':'#b6c0ca'):palette[classes.indexOf(activeClasses[f.geometry_face_id])]||'#b4bec8';for(const tri of f.triangles){let p=tri.map(i=>v[i]);triangles.push({p,color,id:f.geometry_face_id,depth:p.reduce((s,v)=>s+v[2],0)/3})}}
- triangles.sort((a,b)=>a.depth-b.depth);drawn=triangles;
- for(const t of triangles){let p=t.p;ctx.beginPath();ctx.moveTo(p[0][0],p[0][1]);ctx.lineTo(p[1][0],p[1][1]);ctx.lineTo(p[2][0],p[2][1]);ctx.closePath();ctx.fillStyle=t.color;ctx.fill();ctx.strokeStyle=t.color;ctx.lineWidth=.45;ctx.stroke()}}
- sel.addEventListener('change',draw);
- c.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY];moved=false;c.setPointerCapture(e.pointerId)});
- c.addEventListener('pointermove',e=>{if(!drag)return;let dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>1)moved=true;yaw+=dx*.009;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.009));drag=[e.clientX,e.clientY];draw()});
- c.addEventListener('pointerup',e=>{drag=null;if(moved)return;let r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let hit=[...drawn].reverse().find(t=>{let signs=t.p.map((p,i)=>{let q=t.p[(i+1)%3];return (x-q[0])*(p[1]-q[1])-(p[0]-q[0])*(y-q[1])});return signs.every(v=>v>=0)||signs.every(v=>v<=0)});if(hit)document.querySelector('#pick'+d.index).textContent='Situs 面 '+d.face_situs[hit.id]+' · 原始 '+d.raw_face_classes[hit.id]+' → 当前 '+d.face_classes[hit.id]+' · '+statusNames[d.face_statuses[hit.id]]});
- c.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.3,Math.min(4,zoom*Math.exp(-e.deltaY*.001)));draw()},{passive:false});
- draw();
-}
-</script></html>''')
+    content.append('<script type="application/json" id="review-labels">'+json.dumps(TYPE_ZH, ensure_ascii=False)+'</script>')
+    content.append('</main><script>'+js+'</script></body></html>')
     path.write_text('\n'.join(content),encoding='utf-8')
 
 
