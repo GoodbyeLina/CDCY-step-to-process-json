@@ -1,4 +1,19 @@
-"""Generate a Chinese issue lookup and a source-linked human review shortlist."""
+"""中文 issue 查找表与源文件绑定的人工复核清单生成器。
+
+职责：
+    汇总批处理中所有成功模型的待核对几何 issue 频次，并筛选少量待核对候选面的代表性模型，
+    将 OCP 几何面号反查为 Analysis Situs 面编号，生成便于人工对照原始 STEP 复核的 Markdown 清单。
+
+输入：
+    - batch_dir：批处理输出目录（包含 `batch-summary.json` 及各单模型 JSON）。
+    - count：人工核对清单默认挑选的模型数量（默认 10）。
+    - preserve_selection：是否沿用已有清单中的首轮模型名单，仅刷新其确认进度。
+
+输出：
+    - `docs/issues中文查找表.md`（或指定 issue_output）：英文 issue 编码的中文解释与批次统计表。
+    - `<batch_dir>/人工核对清单.md`（或指定 selection_output）：带原始 STEP/JSON 链接与
+      Analysis Situs 面号的人工复核工作表。
+"""
 import argparse
 from collections import Counter
 import hashlib
@@ -7,6 +22,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+# 几何自动校验 issue 英文编码 -> (中文简述, 人工核对要点)
 ISSUES = {
     'end_condition_unresolved': ('端部开口或底部状态未确定', '查看两端是否贯通、有平底、锥底、台阶或与其他结构相交。'),
     'end_ring_not_complete': ('端部圆周边界未通过完整性检查', '检查孔口是否被切开、相交、带缺口，或圆周由多个面/边组成。'),
@@ -18,6 +34,7 @@ ISSUES = {
     'candidate_normal_disagrees_with_hole_or_shaft': ('面的内外朝向与孔/轴候选不符', '区分内孔壁与外圆柱面；必要时检查实体朝向和模型有效性。'),
     'not_a_single_solid': ('模型不是单一实体', '检查是多实体、装配还是开放曲面；当前简单特征规则要求单实体。'),
 }
+# 特征类型英文编码 -> 中文工艺名称
 TYPES = {
     'through_hole': '圆通孔', 'flat_bottom_blind_hole': '平底盲孔',
     'cylindrical_hole_candidate': '圆柱孔候选', 'cylindrical_shaft_segment': '圆柱轴段',
@@ -27,29 +44,49 @@ TYPES = {
     'counterbore': '平底沉孔', 'open_counterbore': '侧向开口沉孔', 'drill_point_blind_hole': '钻尖锥底盲孔',
     'external_fillet': '外圆角', 'conical_chamfer': '圆弧边圆锥倒角',
     'external_cylindrical_flange': '凸缘外圆柱面',
+    'planar_chamfer': '平面倒角', 'multi_step_through_hole': '多级台阶通孔',
+    'multi_step_flat_bottom_blind_hole': '多级平底盲孔', 'stepped_drill_point_blind_hole': '台阶钻尖盲孔',
+    'countersunk_through_hole': '锥形沉头通孔', 'countersunk_blind_hole': '锥形沉头盲孔',
+    'intersecting_hole_network': '交叉通孔组合',
 }
-STATES = {'needs_review': '待核对', 'validated_simple_geometry': '自动几何验证通过', 'human_confirmed': '已人工确认'}
+# 特征验证状态与基础曲面类型的中文映射
+STATES = {'needs_review': '待核对', 'validated_simple_geometry': '基础几何验证通过',
+          'geometry_checks_passed': '组合规则验证通过', 'human_confirmed': '已人工确认'}
 SURFACES = {'Cylinder': '圆柱面', 'Plane': '平面', 'Cone': '圆锥面', 'Sphere': '球面',
             'Torus': '环面', 'BSplineSurface': 'B样条曲面', 'BezierSurface': '贝塞尔曲面'}
 
 
 def read(path):
+    """以 utf-8-sig 读取 JSON 文件，兼容带 BOM 的文本。"""
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
 
 def link(path, label):
+    """生成 Markdown 本地文件链接；用尖括号包裹 POSIX 路径以兼容空格和中文字符。"""
     return f'[{label}](<{Path(path).resolve().as_posix()}>)'
 
 
 def ids_text(ids):
+    """将面编号集合升序排列并以中文顿号连接；为空时返回“无”。"""
     return '、'.join(map(str, sorted(ids))) or '无'
 
 
 def review_faces(data):
+    """汇总模型全部待核对的 Analysis Situs 面编号并构建几何面到 AS 面的一一反查表。
+
+    参数：
+        data: 单模型完整结果字典。
+    返回：
+        (pending_asi, missing, reverse)：
+        - pending_asi: 去重后的待核对 Analysis Situs 面号集合（含待核对特征、未分组及未映射候选面）。
+        - missing: 存在待核对几何面但无法反查到 Analysis Situs 编号的几何面集合。
+        - reverse: `{geometry_face_id: analysis_situs_face_id}` 反向映射字典。
+    """
     m = data['manufacturing']
     mapping = {int(k): v for k, v in m['face_mapping']['analysis_situs_to_geometry'].items()}
     reverse = {}
     for asi, geo in mapping.items():
+        # 严格校验双射：若两个 Analysis Situs 面映射到同一几何面，必须报错避免人工看错面号
         if geo in reverse:
             raise ValueError('Ambiguous reverse face mapping')
         reverse[geo] = asi
@@ -62,6 +99,11 @@ def review_faces(data):
 
 
 def select(rows, count):
+    """筛选适合首轮人工复核的轻量模型：待核对候选面 1～9 个且无映射缺失。
+
+    在候选数量足够时优先排除文件名包含“镜向/镜像/mirror”的镜像件，减少重复核对工作量，
+    并按待核对候选面数升序选取前 count 个。
+    """
     eligible = [r for r in rows if 0 < len(r['pending']) < 10 and not r['missing']]
     # Prefer independent shapes over named mirror copies if enough are available.
     non_mirrors = [r for r in eligible if not any(word in r['relative'].casefold() for word in ('镜向', '镜像', 'mirror'))]
@@ -71,13 +113,18 @@ def select(rows, count):
 
 
 def measurements(feature, faces):
+    """将特征的几何尺寸字典格式化为易读的中文测量摘要。
+
+    若特征为尚未提取结构化尺寸的候选面组，则回退列举其组成面的曲面类型及半径。
+    """
     g = feature['geometry']
     names = {'diameter_mm': '直径', 'radius_mm': '半径', 'width_mm': '宽',
              'overall_length_mm': '总长', 'depth_mm': '深度', 'axial_span_mm': '轴向跨度',
              'pilot_diameter_mm':'小孔直径', 'counterbore_diameter_mm':'沉孔直径',
              'counterbore_depth_mm':'沉孔深', 'total_depth_mm':'总轴向长度',
              'cylindrical_depth_mm':'圆柱段深', 'total_depth_to_tip_mm':'到钻尖总深',
-             'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸'}
+             'axial_setback_mm':'轴向退让', 'radial_setback_mm':'径向退让','c_size_mm':'C尺寸',
+             'setback_a_mm':'A侧退让','setback_b_mm':'B侧退让','total_axial_depth_mm':'轴向总深'}
     parts = [f'{label} {g[key]:.3f} mm' for key, label in names.items() if g.get(key) is not None]
     if feature['type']=='external_cylindrical_flange':
         parts.append('圆柱面轴向跨度不等于凸缘总厚度；总厚度未确定')
@@ -104,6 +151,17 @@ def measurements(feature, faces):
 
 
 def generate(batch_dir, count=10, issue_output=None, selection_output=None, preserve_selection=False):
+    """校验批处理结果与源文件一致性，并写出中文 issue 查找表和人工核对清单。
+
+    参数：
+        batch_dir: 批处理输出根目录（需包含 `batch-summary.json`）。
+        count: 选取的模型数量上限。
+        issue_output: 查找表输出路径，默认 `docs/issues中文查找表.md`。
+        selection_output: 核对清单输出路径，默认 `<batch_dir>/人工核对清单.md`。
+        preserve_selection: 为 True 且目标清单已存在时，按原二级标题保留首轮模型顺序并刷新状态。
+    返回：
+        (selected, eligible)：最终选中的模型行列表与符合筛选条件的模型总数。
+    """
     batch_dir = Path(batch_dir).resolve()
     manifest = read(batch_dir/'batch-summary.json')
     input_root = Path(manifest['input_root'])
@@ -112,6 +170,7 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None, pres
         if item.get('state') != 'success':
             continue
         result_path = batch_dir/item['output']
+        # 双重哈希防脱节：既验证单模型 JSON 未被手工篡改，也验证原始 STEP 未被替换
         if hashlib.sha256(result_path.read_bytes()).hexdigest() != item['output_sha256']:
             raise ValueError(f'Batch result changed after processing: {result_path}')
         data = read(result_path)
@@ -146,7 +205,7 @@ def generate(batch_dir, count=10, issue_output=None, selection_output=None, pres
     for code in sorted(set(ISSUES) | set(counts), key=lambda x: (-counts[x], x)):
         meaning, action = ISSUES.get(code, ('尚未翻译', '请保留原文反馈，不能自动确认。'))
         lookup.append(f'| `{code}` | {meaning} | {action} | {counts[code]} | {model_counts[code]} |')
-    lookup += ['', '状态对照：`needs_review`＝待核对；`validated_simple_geometry`＝自动几何验证通过；`human_confirmed`＝人工确认。', '',
+    lookup += ['', '状态对照：`needs_review`＝待核对；`validated_simple_geometry`＝基础几何验证通过；`geometry_checks_passed`＝组合规则验证通过；`human_confirmed`＝人工确认。', '',
                '数量对照：候选面数不是特征数。多个面可能组成一个孔/槽，同一个面也可能被多个候选组重复使用。', '',
                '其他核对字段：`unmapped_candidate_face_count`＝候选面尚未与几何对应；`ungrouped_candidate_face_count`＝候选面尚未组成特征；`unlinked_pmi_count`＝源标注尚未关联到特征。', '']
     lines = ['# 十个模型人工核对清单', '',

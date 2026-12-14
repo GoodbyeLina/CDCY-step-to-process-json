@@ -1,4 +1,20 @@
-"""Compare frozen AAGNet baseline to geometry constraints without touching originals."""
+"""在不修改任何原始预测与生产文件的前提下，对比冻结 AAGNet 基线与各阶段几何约束规则。
+
+模块职责：
+    1. 支持单件模式（`--outer-profiles` + `--step` + `--prediction`）：对单个零件应用扩展规则与平板外轮廓规则；
+    2. 支持 10 件开发集批量对照模式：按开关逐步叠加“基础孔几何约束 -> 复合孔 -> 圆角/倒角 -> 槽腔与复杂孔”，
+       并校验上一轮已验证面组是否保持不变或合法重组、待复核面是否未在未经验证时静默消失；
+    3. 计算复核队列净减少量、外圆误标安全性指标与复合/倒角尺寸一致性，生成对照 `summary.json` 与 `report.html`。
+
+输入：
+    - `--baseline`：冻结的原始 AAGNet 预测目录（默认 `work/runs/aagnet-mfinstseg/current`）。
+    - 规则开关：`--compound-holes`、`--edge-finishing`、`--extended-features`、`--outer-profiles`。
+    - 生产参考与原始 STEP（仅在几何识别完成后读取用于打分，绝不回写）。
+
+输出：
+    - `<output>/models/*.{constrained|compound|finishing|extended|profile}.json`：本轮约束结果。
+    - `<output>/summary.json` 与 `<output>/report.html`：多阶段对照指标与离线三维复核报告。
+"""
 import argparse
 import copy
 from collections import Counter
@@ -21,6 +37,15 @@ from aagnet.edge_finishing import FINISH_TYPES
 
 
 def finishing_comparison(production,prediction):
+    """将圆角/倒角几何规则输出与人工确认参考特征逐项比对（含面组、类型与关键尺寸）。
+
+    参数：
+        production (dict): 生产批次参考 JSON。
+        prediction (dict): 本轮几何约束后的预测结果。
+
+    返回：
+        list[dict]: 逐条人工确认圆角/倒角参考的比对明细，含尺寸公差核验与总通过标志。
+    """
     rows=[]
     for ref in production['manufacturing']['features']:
         kind=ref['type']
@@ -45,7 +70,16 @@ def finishing_comparison(production,prediction):
 
 
 def review_reduction(previous,current):
-    """Count faces as well as groups, so regrouping cannot masquerade as resolution."""
+    """统计上一轮到本轮人工复核队列的组数与唯一面数变化，防止仅靠合并/拆分组虚报减少量。
+
+    参数：
+        previous (dict): 上一轮约束结果 JSON。
+        current (dict): 本轮约束结果 JSON。
+
+    返回：
+        dict: 包含待复核组数变化、唯一面数变化、旧待复核组全量/部分通过统计，以及
+        `previous_review_faces_absent_without_passing`（用于断言没有任何待复核面未经验证就消失）。
+    """
     before=[f for f in previous['features'] if f['status']=='needs_review']
     after=[f for f in current['features'] if f['status']=='needs_review']
     passed={i for f in current['features'] if f['status']=='geometry_checks_passed' for i in f['geometry_face_ids']}
@@ -68,7 +102,15 @@ def review_reduction(previous,current):
 
 
 def compound_comparison(production,prediction):
-    """Score only after discovery, keeping structure and legacy label scores apart."""
+    """在几何识别完成后，按完整复合孔结构类型（沉孔、开口沉孔、钻尖盲孔）与人工参考逐项打分。
+
+    参数：
+        production (dict): 生产批次参考 JSON。
+        prediction (dict): 本轮几何约束后的预测结果。
+
+    返回：
+        list[dict]: 逐条人工确认复合孔的比对明细，分别核验面组、关键尺寸、关联台阶上下文面及组件角色。
+    """
     rows=[]
     for ref in production['manufacturing']['features']:
         if ref['status']!='human_confirmed' or ref['type'] not in COMPOUND_TYPES:
@@ -96,6 +138,14 @@ def compound_comparison(production,prediction):
 
 
 def compound_metrics(rows):
+    """按复合孔结构类型聚合已知参考数、结构面组一致数与全项检查通过数。
+
+    参数：
+        rows (list[dict]): 所有零件的 `compound_comparison()` 合并结果。
+
+    返回：
+        dict: 以复合孔类型为键的汇总指标字典。
+    """
     return {kind:{'known_features':sum(r['reference_type']==kind for r in rows),
                   'exact_structure_and_group_matches':sum(r['reference_type']==kind and r['exact_structure_and_group_match'] for r in rows),
                   'all_checks_matches':sum(r['reference_type']==kind and r['all_checks_match'] for r in rows)}
@@ -103,13 +153,24 @@ def compound_metrics(rows):
 
 
 def score_rows(rows,status):
+    """按参考状态（`human_confirmed` 或 `validated_simple_geometry`）筛选比对行并计算指标。"""
     return metrics([r for r in rows if r['reference_status']==status])
 
 
 def run_frozen(source, raw, **options):
-    """Rebuild geometry without loading production features or review labels."""
+    """从原始 STEP 重新提取纯几何信息（严禁加载生产特征或人工标签），再施加几何约束规则。
+
+    参数：
+        source (Path): 原始 STEP 文件路径。
+        raw (dict): 冻结的原始 AAGNet 预测结果。
+        **options: 透传给 `aagnet.refine.constrain()` 的规则开关（如 `compound_holes`、`edge_finishing` 等）。
+
+    返回：
+        dict: 经过几何约束后处理的新结果字典。
+    """
     if sha(source) != raw['source_sha256']:
         raise ValueError('Frozen prediction belongs to changed source')
+    # 强制关闭 auto_review，确保约束算法输入中不包含任何参考特征答案，杜绝数据泄漏
     geometry = extract(source, auto_review=False)
     if 'manufacturing' in geometry:
         raise ValueError('Geometry constraint input unexpectedly contains reference features')
@@ -123,6 +184,7 @@ def run_frozen(source, raw, **options):
 
 
 def main():
+    """命令行入口：分发单件外轮廓模式或 10 件批量多阶段对照评估，并校验所有只读输入完整性。"""
     for stream in (sys.stdout,sys.stderr):
         stream.reconfigure(encoding='utf-8',errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
@@ -161,12 +223,14 @@ def main():
     frozen_dirs=[baseline]+([geometry_previous] if compound_enabled else [])+([previous] if args.edge_finishing else [])
     if args.extended_features:
         frozen_dirs.append(ROOT/'work/runs/aagnet-compound-holes/current')
+    # 严格隔离输出目录：必须位于 work/ 下，且不能与任何冻结的基线/上一轮目录重叠
     if not output.is_relative_to(ROOT/'work') or any(output.is_relative_to(p) or p.is_relative_to(output) for p in frozen_dirs):
         parser.error('Output must be in work/ and separate from all frozen experiment inputs')
     worksheet = ROOT/'data/output/batch/人工核对清单.md'
     names = re.findall(r'^## \d+\. (.+\.(?:STEP|step))\s*$',worksheet.read_text(encoding='utf-8-sig'),re.M)
     if len(names)!=10 or len(set(names))!=10:
         raise ValueError('Expected the original ten-model selection')
+    # 记录运行前全部受保护生产文件、冻结基线与上一轮结果的 SHA-256，结束时验证均未被篡改
     protected = list((ROOT/'data/output/batch').rglob('*.json'))+list((ROOT/'data/reviews').rglob('*.json'))
     protected += [ROOT/'data/raw/2026/7-1'/n for n in names]
     before = {str(p):sha(p) for p in protected}
@@ -220,6 +284,7 @@ def main():
                         item.update(finishing_comparison=finishing_comparison(production,constrained),
                             review_reduction=review_reduction(prior,constrained),
                             finishing_prediction_counts=constrained['constraints']['edge_finishing_discovery']['accepted_counts'])
+                        # 回归保护：上一轮已通过几何检查的面组必须继续保留；开启扩展规则后允许重组为更大的完整结构，但不能丢失验证
                         prior_passed={tuple(sorted(f['geometry_face_ids'])):f for f in prior['features'] if f['status']=='geometry_checks_passed'}
                         current_passed={tuple(sorted(f['geometry_face_ids'])):f for f in constrained['features'] if f['status']=='geometry_checks_passed'}
                         item['previous_verified_groups_preserved']=all(ids in current_passed and f['class']==current_passed[ids]['class']

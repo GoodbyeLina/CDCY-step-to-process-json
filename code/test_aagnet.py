@@ -1,4 +1,12 @@
-"""Regression checks for experiment mapping, scoring scope and baseline decoder."""
+"""AAGNet 评测映射、解码器、几何约束修正与边倒圆/倒角发现回归测试。
+
+覆盖模块：
+- `aagnet.common` / `aagnet.evaluate` / `aagnet.infer`：几何签名唯一映射、复核网页分组与面板、
+  评测统计口径及基线 logits 解码。
+- `aagnet.constrained_evaluate`：倒圆倒角与复合孔评测打分、复核降噪统计。
+- `aagnet.refine` / `aagnet.compound` / `production_features`：简单孔拆分、内外表面判定、
+  复合孔（沉头孔/开口沉头孔/钻尖盲孔/多级台阶孔）几何发现、实体空腔校核及圆角/倒角识别。
+"""
 import unittest
 import copy
 from pathlib import Path
@@ -26,6 +34,10 @@ from OCP.TopAbs import TopAbs_EDGE
 
 
 class AAGNetEvaluationTests(unittest.TestCase):
+    """验证复核视图分组、几何签名映射、评测指标口径、神经解码与复合/修饰特征打分规则。"""
+
+    # --- 复核面板分组与几何签名映射 ---
+
     def test_review_groups_preserve_table_indices_and_stages(self):
         model={'comparison':[{'reference_id':'F01','reference_type':'through_hole','geometry_face_ids':[4]}]}
         original={'features':[{'id':'P01','class':'through_hole','geometry_face_ids':[4,5]}]}
@@ -54,6 +66,8 @@ class AAGNetEvaluationTests(unittest.TestCase):
             unique_mapping(predicted,{7:('Plane:TopAbs_FORWARD',[1.]),8:('Plane:TopAbs_FORWARD',[1.])})
         with self.assertRaises(ValueError):
             unique_mapping(predicted,{7:('Plane:TopAbs_REVERSED',[1.])})
+
+    # --- 评测口径、解码器与修饰/复合特征打分 ---
 
     def test_unsupported_classes_are_not_counted_as_wrong(self):
         rows=[{'expected_broad_class':'round','face_total':2,'face_correct':1,
@@ -129,7 +143,10 @@ class AAGNetEvaluationTests(unittest.TestCase):
 
 
 class GeometryConstraintTests(unittest.TestCase):
+    """验证几何约束引擎（`constrain`）在孔拆分、内外壁判定与复合孔发现中的准确性与防泄题隔离。"""
+
     def fixture(self,solid):
+        """将 OCCT 实体导出为临时 STEP，并构造面索引故意错位的模拟 AAGNet 原始预测数据。"""
         temp=tempfile.TemporaryDirectory(prefix='cdcy-constraint-test-'); self.addCleanup(temp.cleanup)
         path=Path(temp.name)/'part.step'
         writer=STEPControl_Writer(); writer.Transfer(solid,STEPControl_AsIs); writer.Write(str(path))
@@ -150,8 +167,11 @@ class GeometryConstraintTests(unittest.TestCase):
         return geometry,shape,raw
 
     def cut_hole(self,solid,x,y,z,radius,height):
+        """在指定实体上沿 +Z 方向布尔切除一个圆柱孔。"""
         cutter=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x,y,z),gp_Dir(0,0,1)),radius,height).Shape()
         return BRepAlgoAPI_Cut(solid,cutter).Shape()
+
+    # --- 简单孔分组拆分、内外壁判定与局部残壁保守降级 ---
 
     def test_parallel_holes_are_split_and_original_prediction_is_unchanged(self):
         solid=BRepPrimAPI_MakeBox(30,30,10).Shape()
@@ -221,6 +241,8 @@ class GeometryConstraintTests(unittest.TestCase):
         self.assertFalse(same_cylinder(a,rec([1,0,0],[0,0,1])))
         self.assertFalse(same_cylinder(a,rec([0,0,0],[0,0,1],5)))
 
+    # --- 复合孔（沉头孔、开口沉头孔、钻尖盲孔、多级台阶孔）几何发现与弃权 ---
+
     def test_compound_counterbore_is_discovered_without_neural_or_review_labels(self):
         solid=BRepPrimAPI_MakeBox(30,30,20).Shape()
         for r,z,h in ((3,-1,22),(5,12,10)): solid=self.cut_hole(solid,15,15,z,r,h)
@@ -263,6 +285,7 @@ class GeometryConstraintTests(unittest.TestCase):
             self.assertAlmostEqual(f['geometry']['counterbore_depth_mm'],8)
 
     def drill_bottom_solid(self,angle=118,stepped=False):
+        """构造带指定钻尖顶角的盲孔实体（可选顶部叠加沉头台阶），返回实体与钻尖锥高。"""
         import math
         radius=2.5; height=radius/math.tan(math.radians(angle/2))
         cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,15,15),gp_Dir(0,0,1)),radius,16).Shape()
@@ -312,6 +335,17 @@ class GeometryConstraintTests(unittest.TestCase):
         self.assertFalse(any(f['class'] in ('counterbore','drill_point_blind_hole') for f in out['features']))
         self.assertTrue(out['constraints']['compound_discovery']['rejected_reason_counts']['drill_bottom_with_diameter_steps_not_supported'])
 
+    def test_batch_review_keeps_stepped_drill_tip_and_shoulder_together(self):
+        from production_features import inspect_bores
+        solid,height=self.drill_bottom_solid(stepped=True)
+        geometry,shape,_=self.fixture(solid)
+        groups=inspect_bores(geometry,shape)
+        self.assertEqual([g['type'] for g in groups],['stepped_drill_point_blind_hole'])
+        g=groups[0]['geometry']
+        self.assertAlmostEqual(g['total_axial_depth_mm'],15+height)
+        self.assertEqual(len(g['segments']),2)
+        self.assertIn(0.0,g['cones'][0]['diameters_mm'])
+
     def test_nominal_void_check_rejects_material_obstruction(self):
         from aagnet.compound import assert_void
         solid=BRepPrimAPI_MakeBox(10,10,10).Shape()
@@ -321,11 +355,14 @@ class GeometryConstraintTests(unittest.TestCase):
 
 
 class EdgeFinishingTests(unittest.TestCase):
+    """验证内/外圆角与平面/圆锥倒角的纯几何发现、刚体旋转不变性、分片合并与抗干扰弃权。"""
+
     fixture=GeometryConstraintTests.fixture
     cut_hole=GeometryConstraintTests.cut_hole
     drill_bottom_solid=GeometryConstraintTests.drill_bottom_solid
 
     def edge_at(self,shape,x,y):
+        """查找实体上位于 `(x, y)` 坐标处的竖直直线棱边，用于施加圆角或倒角。"""
         edges=mapped(shape,TopAbs_EDGE)
         for i in range(1,edges.Extent()+1):
             e=TopoDS.Edge_s(edges.FindKey(i));c=BRepAdaptor_Curve(e)
@@ -336,11 +373,13 @@ class EdgeFinishingTests(unittest.TestCase):
         self.fail('Requested vertical construction edge missing')
 
     def rounded_box(self):
+        """构造 20×20×20 方块并在 `(0, 0)` 竖直棱边施加 R2 外圆角。"""
         solid=BRepPrimAPI_MakeBox(20,20,20).Shape()
         builder=BRepFilletAPI_MakeFillet(solid);builder.Add(2,self.edge_at(solid,0,0));builder.Build()
         self.assertTrue(builder.IsDone());return builder.Shape()
 
     def beveled_box(self,unequal=False,two=False):
+        """构造 20×20×20 方块并施加等距/不等距、单边或双边平面倒角。"""
         solid=BRepPrimAPI_MakeBox(20,20,20).Shape();edge=self.edge_at(solid,0,0)
         builder=BRepFilletAPI_MakeChamfer(solid)
         if unequal:
@@ -353,6 +392,7 @@ class EdgeFinishingTests(unittest.TestCase):
         builder.Build();self.assertTrue(builder.IsDone());return builder.Shape()
 
     def run_finishing(self,solid):
+        """清空神经预测并注入有毒参考字段后运行约束引擎，仅返回发现的圆角/倒角特征。"""
         geometry,shape,raw=self.fixture(solid)
         # Neither neural classes nor human reviews provide the answer.
         raw['features']=[]
@@ -363,6 +403,8 @@ class EdgeFinishingTests(unittest.TestCase):
         self.assertEqual(raw,saved)
         self.assertFalse(out['constraints']['edge_finishing_discovery']['reference_labels_used'])
         return [f for f in out['features'] if f.get('structure_type') in ('internal_fillet','external_fillet','planar_chamfer','conical_chamfer')]
+
+    # --- 内/外圆角几何判定与姿态旋转不变性 ---
 
     def test_external_round_requires_two_tangent_supports(self):
         features=self.run_finishing(self.rounded_box())
@@ -398,6 +440,8 @@ class EdgeFinishingTests(unittest.TestCase):
                 solid=self.cut_hole(BRepPrimAPI_MakeBox(20,20,10).Shape(),x,10,-1,4,12)
                 self.assertFalse(any(f['class'].endswith('fillet') for f in self.run_finishing(solid)))
 
+    # --- 平面倒角与圆锥倒角识别及非倒角几何防误判 ---
+
     def test_equal_planar_chamfer_measures_c_and_keeps_distinct_edges_separate(self):
         for two in (False,True):
             features=[f for f in self.run_finishing(self.beveled_box(two=two)) if f['class']=='planar_chamfer']
@@ -424,6 +468,8 @@ class EdgeFinishingTests(unittest.TestCase):
     def test_drill_tip_remains_blind_hole_not_chamfer(self):
         solid,_=self.drill_bottom_solid()
         self.assertEqual(self.run_finishing(solid),[])
+
+    # --- 分片圆角/倒角合并与被孔打断时的保守弃权 ---
 
     def test_round_split_into_two_cylindrical_patches_is_one_feature(self):
         import math

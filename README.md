@@ -25,6 +25,9 @@
 | `code/step_features.py` | 孔槽分组、几何校验、人工确认重放与PMI关联 | 生产基础，部分纯几何校验被试验复用 |
 | `code/analysis_situs_probe.ps1` | 无界面调用Situs，导出候选、AAG与BREP | 生产基础 |
 | `code/batch_step.py` | 批量、缓存、单件隔离、超时、失败重试 | 生产入口 |
+| `code/production_features.py` | 重放人工确认后组合孔结构，再检查平面和圆锥倒角 | 批处理默认启用 |
+| `code/rebuild_step.py` | 仅依JSON（完整B-Rep或等厚支架特征）反向重建STEP并回读自检 | 回环验证工具 |
+| `code/aagnet/batch_review.py` | 由正式 JSON 和原始 STEP 生成离线双视图 | 支持同批 AAGNet 样本对照 |
 | `code/review_lookup.py` | issue中文索引、模型筛选与核对表 | 人工校核入口 |
 | `code/aagnet/common.py` | 标准库JSON读写、SHA-256、双向唯一面映射 | 推理、几何规则、评估共用，不依赖报告或神经网络环境 |
 | `code/aagnet/infer.py` | 官方MFInstSeg权重的隔离推理 | 神经网络试验 |
@@ -127,10 +130,11 @@ Analysis Situs 候选面识别：
 
 十件本轮通过5个圆角、61个平面倒角、5个圆锥倒角。已有人工参考中的5个圆角和2个圆锥倒角，其面组、结构及尺寸均匹配；其余64个没有完整独立人工标注，应先抽检。既有48个已验证孔特征的组成面、类型和计算尺寸不变。`needs_review` 从107组降至41组，另有2组外圆用途待确认；按 `review_required` 总计109→43组，减少66组，约60.6%。原常规待核对唯一面数137→66，没有丢弃未验证面以减少计数。报告提供逐件比较、剩余项定位、圆角倒角尺寸表和验证状态着色：绿为规则通过、橙为待复核、紫为孔标签拒绝但外圆用途未确认、灰为未分组。队列减少不等于人工工时实测，也不表示整件全部特征已覆盖。
 
-批量识别整个文件夹（默认递归识别 `.step/.stp`，忽略大小写）：
+批量识别整个文件夹（默认递归识别 `.step/.stp`，忽略大小写）。生产入口自动使用已验证的几何规则处理平底和钻尖盲孔、台阶孔、锥形孔口、交叉通孔以及平面和圆锥倒角，无需网络推理。人工确认优先，组合孔覆盖的孔段和倒角不另计，候选组剩余面按连通性重新分组。
 
 ```powershell
-./.venv/Scripts/python.exe ./code/batch_step.py 'data/raw/2026/7-1'
+./.venv/Scripts/python.exe ./code/batch_step.py 'data/raw/2026/7-8' --output 'data/output/batch-7-8'
+./.venv/Scripts/python.exe ./code/aagnet/batch_review.py 'data/output/batch-7-8' 'deliverables/第二批7-8-三维特征复核.html' --title '第二批 7–8 · 三维特征复核'
 ```
 
 默认输出到 `data/output/batch/`：`models/` 下按输入的相对目录保存每个零件的一份 JSON，例如 `models/子目录/零件.STEP.json`；扩展名和相对目录保留，同名文件不相互覆盖。`batch-summary.json` 汇总处理状态、错误、待核对项和 PMI 缺失情况，并在每件处理后更新。另保留一个固定的 `.batch.lock` 防止同时写入同一批次。
@@ -139,8 +143,10 @@ Analysis Situs 候选面识别：
 - 修复模型后只重试失败项：追加 `--retry-failed`。若需全部重跑，追加 `--force`。
 - 自定义输出：`--output 'data/output/另一批次'`。同一输出目录绑定同一输入根目录；更换输入根目录请使用另一输出目录。
 - 只更新正在核对的零件：追加 `--only 'YG260606-90-12A.step'`；可以重复 `--only` 指定多件。其他模型保留原结果，汇总标记 `not_selected`，后续普通批处理仍会按各自版本指纹判断是否更新。
+- `manufacturing.features` 保存当前有效的 F 组。`geometry_checks_passed` 表示组合规则通过，`validated_simple_geometry` 表示基础几何通过，汇总中的 `geometry_checks_passed` 是两者之和。网页中的孔结构和倒角是通过组的子集。被替换的旧组号仅用于追溯，跨批次应以源文件哈希和面号核对。
+- `candidate_face_ids` 保留映射后的 Analysis Situs 候选面。网页左图使用这些原始候选，右图直接读取本次 JSON。尺寸按字段后缀读取，`_mm` 为毫米，`_deg` 为度。
 - 每个识别/提取阶段默认超时 180 秒，可用 `--timeout 300` 调整；单件超时、程序崩溃或坏文件不阻断其他模型。
-- `--no-recursive` 只处理当前目录；`--reviews-dir 'data/reviews'` 指定人工确认目录。先查相对目录下的同名确认，再查根目录同名确认；记录不匹配时该件报错，不能静默套用。
+- `--no-recursive` 只处理当前目录。`--reviews-dir 'data/reviews'` 指定人工确认目录。先查相对目录下的同名确认，再查根目录同名确认。共享目录中的同名记录若未曾用于本件，且哈希能匹配其他批次的同名 STEP，则仅在批次清单标记 `review_not_applied`，本件继续自动识别。其他不匹配的记录仍报错。
 - 中间 BREP、AAG 和详细日志默认在临时目录处理后清理；只有显式 `--keep-debug` 才保存到输出目录 `.debug/`。源 STEP 不修改。
 - 处理失败会移除本程序此前生成的该件旧结果，避免把旧数据当作本次成功；不覆盖不属于本批次的已有文件。输入中移除的模型不再列入本次汇总，其历史输出不自动清理，消费结果应以本次汇总中的成功项为准。
 - 批处理结束：有失败项时返回码为 1，启动配置错误为 2；成功处理不等于所有特征均已识别，仍须检查 `needs_review` 和 `partial_feature_coverage`。

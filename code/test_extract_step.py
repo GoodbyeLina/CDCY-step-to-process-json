@@ -1,3 +1,10 @@
+"""STEP 几何提取、PMI 读取、基础制造特征校验与 B-Rep 重建单元测试。
+
+覆盖模块：
+- `extract_step`：STEP 模型解析、单位归一化、语义 PMI（XDE）读取与拓扑索引映射。
+- `step_features`：基础孔/槽/腔特征分组、面拓扑匹配、人工复核记录绑定与防陈旧/篡改校验。
+- `rebuild_step`：完整 B-Rep JSON 导出与重建 STEP 的几何布尔等价性往返验证。
+"""
 import math
 from pathlib import Path
 import tempfile
@@ -23,15 +30,21 @@ from OCP.XCAFDimTolObjects import (XCAFDimTolObjects_GeomToleranceObject,
 
 
 class ExtractionTests(unittest.TestCase):
+    """验证 STEP 几何提取、语义 PMI 往返、特征校验、人工复核及 B-Rep 重建的端到端行为。"""
+
     def setUp(self):
+        """为每个用例创建隔离的临时目录与默认 STEP 输出路径。"""
         self.temp = tempfile.TemporaryDirectory(prefix='cdcy-test-')
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)/'test.step'
 
     def write(self, shape):
+        """将 OCCT 构造的测试实体写入临时 STEP 文件。"""
         writer = STEPControl_Writer()
         writer.Transfer(shape, STEPControl_AsIs)
         self.assertEqual(writer.Write(str(self.path)), IFSelect_RetDone)
+
+    # --- 基础几何提取、单位归一化与语义 PMI 往返 ---
 
     def test_box_and_absent_pmi(self):
         self.write(BRepPrimAPI_MakeBox(10, 20, 30).Shape())
@@ -127,7 +140,10 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual({r['kind'] for r in features[0]['pmi_refs']}, {'dimensions', 'geometric_tolerances'})
         self.assertEqual(dimensions[0]['feature_links'][0]['feature_id'], features[0]['id'])
 
+    # --- 孔与长圆槽/腔特征分组与几何校验 ---
+
     def group_holes(self):
+        """提取当前临时 STEP，并以全部圆柱面作为候选集执行孔特征分组。"""
         data = extract(self.path)
         _, shape = read_pmi(self.path, with_shape=True)
         candidates = {f['id'] for f in data['faces'] if f['surface_type'] == 'Cylinder'}
@@ -182,6 +198,7 @@ class ExtractionTests(unittest.TestCase):
             self.assertIsNone(feature['geometry']['depth_mm'])
 
     def slot_case(self, bottom, expected_type, expected_depth):
+        """构造带两端圆弧的通/盲长圆槽实体，校验归类与宽、长、深尺寸。"""
         block = BRepPrimAPI_MakeBox(40, 30, 20).Shape()
         cutter = BRepPrimAPI_MakeBox(gp_Pnt(12, 12, bottom), 10, 6, 22-bottom).Shape()
         for x in (12, 22):
@@ -208,6 +225,8 @@ class ExtractionTests(unittest.TestCase):
 
     def test_flat_bottom_obround_pocket(self):
         self.slot_case(8, 'flat_bottom_obround_pocket', 12)
+
+    # --- 面拓扑映射与候选文件源一致性校验 ---
 
     def test_face_mapping_does_not_assume_same_indices(self):
         shape = BRepPrimAPI_MakeBox(10, 20, 30).Shape()
@@ -239,6 +258,8 @@ class ExtractionTests(unittest.TestCase):
         path.write_text(json.dumps({'source_sha256': '0'*64}))
         with self.assertRaisesRegex(ValueError, 'different source STEP'):
             extract(self.path, path)
+
+    # --- 人工复核记录绑定、陈旧/篡改拦截与复合特征归并 ---
 
     def test_bound_human_review_and_stale_review_rejection(self):
         import copy
@@ -284,6 +305,7 @@ class ExtractionTests(unittest.TestCase):
                 apply_reviews(copy.deepcopy(original), shape, path)
 
     def confirm_compound(self, kind):
+        """校验复合特征（沉头孔/钻尖盲孔）人工复核记录的完整性拦截与多记录归并逻辑。"""
         import json
         from OCP.TopoDS import TopoDS
         from step_features import apply_reviews, face_fingerprint
@@ -523,6 +545,7 @@ class ExtractionTests(unittest.TestCase):
             reviewed_open_counterbore(data,shape,sorted(ids),[floor])
 
     def interrupted_hole_fixture(self, blind=False):
+        """构造被铣削台阶截断的横孔实体（支持通孔/盲孔），返回提取数据、实体、孔壁面与台阶平面。"""
         box=BRepPrimAPI_MakeBox(30,10,10).Shape()
         cylinder=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15,-1,5.4),gp_Dir(0,1,0)),1.65,8 if blind else 12).Shape()
         cut_y=5.5 if blind else 8.5
@@ -553,6 +576,36 @@ class ExtractionTests(unittest.TestCase):
         data,shape,ids,plane=self.interrupted_hole_fixture(blind=True)
         with self.assertRaisesRegex(ValueError,'exit the solid'):
             reviewed_interrupted_hole(data,shape,ids,[plane])
+
+    # --- 完整 B-Rep JSON 导出与重建实体布尔等价性往返 ---
+
+    def test_full_brep_json_roundtrip_with_cone_and_hole(self):
+        import json
+        import rebuild_step
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.TopAbs import TopAbs_SOLID
+        block = BRepPrimAPI_MakeBox(40, 30, 20).Shape()
+        cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(20, 15, 8), gp_Dir(0, 0, 1)), 4.0, 14.0).Shape()
+        tip = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(20, 15, 8), gp_Dir(0, 0, -1)), 4.0, 0.0, 2.5).Shape()
+        drill = BRepAlgoAPI_Fuse(cyl, tip).Shape()
+        part = BRepAlgoAPI_Cut(block, drill).Shape()
+        self.write(part)
+        data = extract(self.path, auto_review=False)
+        self.assertTrue(rebuild_step.has_full_brep(data))
+        self.assertIn('topology', data)
+        self.assertTrue(all('wires' in f for f in data['faces']))
+        self.assertTrue(all('vertex_ids' in e for e in data['edges']))
+        jpath = Path(self.temp.name) / 'part.json'
+        spath = Path(self.temp.name) / 'rebuilt.step'
+        jpath.write_text(json.dumps(data), encoding='utf-8')
+        rebuild_step.rebuild(jpath, spath)
+        _, rebuilt = read_pmi(spath, with_shape=True)
+        _, orig = read_pmi(self.path, with_shape=True)
+        for a, b in ((orig, rebuilt), (rebuilt, orig)):
+            cut = BRepAlgoAPI_Cut(a, b)
+            self.assertTrue(cut.IsDone())
+            self.assertEqual(mapped(cut.Shape(), TopAbs_SOLID).Extent(), 0)
 
 
 if __name__ == '__main__':

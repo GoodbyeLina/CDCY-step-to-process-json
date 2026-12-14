@@ -1,4 +1,24 @@
-"""Conservative geometric grouping and explicit PMI association; no AI calls."""
+"""基于 OpenCASCADE（OCP）的保守几何特征分组、跨内核面映射与 PMI 显式关联模块。
+
+职责：
+    1. 跨内核拓扑对齐：校验 Analysis Situs 导出的 `model.brep` 与 `aag.json`，通过解析面几何
+       不变签名与双向唯一匹配将 Analysis Situs 面号映射到 OCP 读取的 STEP 面号；
+    2. 保守特征验证：仅对满足严格几何与拓扑闭合条件的简单圆柱孔、圆柱轴段、长圆通槽/平底长圆型腔
+       标记为 `validated_simple_geometry`，其余一律保留为 `needs_review` 候选；
+    3. 人工复核验真：加载源文件 SHA-256 与面指纹双重绑定的 `cdcy.feature-review.v1` 复核记录，
+       重新用 OCCT 几何核验沉孔、侧向开口沉孔、钻尖锥底盲孔、局部截断通孔、外凸缘及圆锥倒角；
+    4. 显式 PMI 关联：仅按源 PMI 目标面与特征组成面的交集建立双向链接，不做任何 AI 或公差推断。
+
+输入：
+    - data：由 `extract_step.py` 提取的基础几何与 PMI 字典。
+    - shape：对应的 OCCT `TopoDS_Shape` 实体。
+    - result_path：Analysis Situs 探针输出的 `result.json`（同目录需含 `model.brep` 与 `aag.json`）。
+    - review_path：可选的人工复核 JSON（`cdcy.feature-review.v1`）。
+
+输出：
+    - `associate()` 返回挂载于 `data['manufacturing']` 的完整制造特征字典；
+    - `apply_reviews()` 原地更新 `data['manufacturing']` 并重算 PMI 关联。
+"""
 import hashlib
 import json
 import math
@@ -18,18 +38,27 @@ from extract_step import bounds, mapped, xyz
 
 
 def dot(a, b):
+    """计算两个三维向量的点积。"""
     return sum(x*y for x, y in zip(a, b))
 
 
 def norm(v):
+    """计算三维向量的欧几里得模长。"""
     return math.sqrt(dot(v, v))
 
 
 def sub(a, b):
+    """计算三维向量差 a - b。"""
     return [x-y for x, y in zip(a, b)]
 
 
 def canonical_axis(point, direction):
+    """将三维轴线规范化为唯一表示 (proj_point, unit_dir)，便于同轴性比较。
+
+    处理原因：同一条圆柱/圆锥轴线在不同面或不同内核中可能方向相反，或参考点沿轴线平移；
+    这里先规定首个绝对值大于 1e-10 的方向分量为正以统一符号，再将参考点投影到过原点且垂直于
+    轴线的平面上（消除沿轴平移自由度）。前置假设：direction 已为单位向量。
+    """
     d = list(direction)
     for component in d:
         if abs(component) > 1e-10:
@@ -40,10 +69,22 @@ def canonical_axis(point, direction):
 
 
 def close(a, b, tol=1e-5):
+    """按相对容差 1e-9 与绝对容差 tol（默认 1e-5 mm）比较两个浮点数是否相等。"""
     return math.isclose(a, b, rel_tol=1e-9, abs_tol=tol)
 
 
 def signature(face):
+    """计算解析面的几何与拓扑不变签名，用于跨内核面匹配与人工复核指纹校验。
+
+    参数：
+        face: OCCT `TopoDS_Face`。
+    返回：
+        (kind_with_orientation, values)：
+        - 若面属于 5 类解析曲面（Plane/Cylinder/Cone/Sphere/Torus），返回带 `face.Orientation()`
+          的类别标签及浮点数特征向量（面积、质心、包围盒、排序后的边长/边质心与顶点坐标，
+          圆柱面额外附带半径与规范轴线）；
+        - 非解析曲面（如 B 样条）返回 `(kind, None)`。
+    """
     surf = BRepAdaptor_Surface(face)
     kind = surf.GetType().name.replace('GeomAbs_', '')
     if kind not in ('Plane', 'Cylinder', 'Cone', 'Sphere', 'Torus'):
@@ -52,6 +93,7 @@ def signature(face):
     BRepGProp.SurfaceProperties_s(face, props)
     box = bounds(face)
     values = [props.Mass(), *xyz(props.CentreOfMass()), *box['min'], *box['max']]
+    # 不同内核导出/导入时子边和子顶点的遍历顺序不固定，按 6 位小数取整后字典序排列以消除顺序差异
     for kind_enum in (TopAbs_EDGE, TopAbs_VERTEX):
         children = mapped(face, kind_enum)
         measures = []
@@ -70,10 +112,12 @@ def signature(face):
         cyl = surf.Cylinder()
         p, d = canonical_axis(xyz(cyl.Location()), xyz(cyl.Axis().Direction()))
         values.extend([cyl.Radius(), *p, *d])
+    # 将 TopoDS_Face 朝向编入类型标签：避免把内外法向相反的重合面误判为同一面
     return kind + ':' + face.Orientation().name, values
 
 
 def face_fingerprint(face):
+    """基于解析面签名生成 SHA-256 指纹（数值取 7 位小数），用于绑定人工复核记录防模型静默变更。"""
     kind, values = signature(face)
     if values is None:
         raise ValueError('Review fingerprints currently require analytic faces')
@@ -82,7 +126,18 @@ def face_fingerprint(face):
 
 
 def conical_chamfer_geometry(data, shape, fid):
+    """校验并测量单个圆锥倒角面的几何参数。
+
+    参数：
+        data: 几何提取结果字典。
+        shape: OCCT 实体。
+        fid: 待校验圆锥面在 OCP 中的 1-based 面编号。
+    返回：
+        包含规范轴线、端半径区间、轴向/径向退让、倒角半角与圆锥顶角、C 尺寸（仅 45° 时非空）
+        及邻接同轴圆柱面编号的字典；不满足有限完整圆锥带条件时抛出 ValueError。
+    """
     face=TopoDS.Face_s(mapped(shape,TopAbs_FACE).FindKey(fid))
+    # restrict=True 使适配器参数域限定在面的 UV 边界内，以便准确采样两端 V 边界点
     surf=BRepAdaptor_Surface(face,True)
     if surf.GetType().name != 'GeomAbs_Cone':
         raise ValueError('Conical chamfer review requires a cone surface')
@@ -128,6 +183,11 @@ def conical_chamfer_geometry(data, shape, fid):
 
 
 def relink_pmi(data, features):
+    """按面编号交集全量重建源 STEP PMI（尺寸、形位公差、基准）与特征列表之间的双向链接。
+
+    说明：特征拆分、合并或人工复核完成后均需调用本函数；仅记录“源 PMI 目标面与特征面存在重叠”，
+    绝不替多目标尺寸推断单个特征的加工公差。
+    """
     for feature in features:
         feature['pmi_refs']=[]
         feature['design_tolerances']=None
@@ -151,7 +211,11 @@ def relink_pmi(data, features):
 
 
 def _open_end(data, shape, wall_ids, center, radius, direction):
-    """Check a complete circular mouth against surrounding planar faces."""
+    """校验圆柱孔口是否为完整闭合圆周且在邻接端面上确实开口。
+
+    用 BRepClass_FaceClassifier 判定圆心落在每个邻接垂直平面之外（TopAbs_OUT），
+    若为 TopAbs_IN 说明被平面封底而非开口。不满足时抛出 ValueError。
+    """
     edges = mapped(shape, TopAbs_EDGE)
     faces = mapped(shape, TopAbs_FACE)
     records = {e['id']: e for e in data['edges']}
@@ -177,7 +241,18 @@ def _open_end(data, shape, wall_ids, center, radius, direction):
 
 
 def reviewed_interrupted_hole(data, shape, ids, context_ids):
-    """Validate a user-confirmed through connection without requiring a full wall."""
+    """校验人工确认的“被铣削平面局部截断的贯通圆孔”，不要求孔壁为完整 360° 圆柱。
+
+    参数：
+        data: 几何提取结果字典。
+        shape: OCCT 单实体。
+        ids: 组成孔壁的内圆柱面编号列表。
+        context_ids: 与孔壁相交且位于轴向区间内部的截断平面编号列表。
+    校验要点：
+        1. 内圆柱面（TopAbs_REVERSED）同轴等径且拓扑连通，残余面积严格小于完整圆柱包络；
+        2. 轴线两端向外微偏 1e-4 mm 均在实体外部（TopAbs_OUT）；
+        3. 用 BRepAlgoAPI_Common 求轴线段与实体的布尔交集，交集长度为 0 才确认贯通无材料阻挡。
+    """
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
     records={f['id']:f for f in data['faces']}
@@ -233,7 +308,14 @@ def reviewed_interrupted_hole(data, shape, ids, context_ids):
 
 
 def reviewed_external_flange(data, shape, ids, record):
-    """Measure user-identified flange walls without inferring total thickness."""
+    """校验并测量人工确认的凸缘外圆柱壁（TopAbs_FORWARD），不推断含倒角/槽的总厚度。
+
+    参数：
+        data: 几何提取结果字典。
+        shape: OCCT 单实体。
+        ids: 组成凸缘外壁的圆柱面编号列表。
+        record: 人工复核记录字典（需提供 diameter_mm 与 upper/lower 的 flange_position）。
+    """
     records = {f['id']: f for f in data['faces']}
     if mapped(shape,TopAbs_SOLID).Extent() != 1 or not ids:
         raise ValueError('Flange confirmation requires one solid and external walls')
@@ -278,7 +360,12 @@ def reviewed_external_flange(data, shape, ids, record):
 
 
 def reviewed_open_counterbore(data, shape, ids, context_ids):
-    """Check a partial large bore joined to a complete pilot at a shared floor."""
+    """校验人工确认的“侧向开口沉孔”：完整小径导孔 + 侧向开口恒定圆弧大径沉孔 + 共享垂直台阶面。
+
+    返回：(geometry_dict, component_roles_dict)。
+    校验要点：大径沉孔两端弧长扫角与侧壁面积需一致，且构造名义大孔圆柱与实体做布尔交
+    （BRepAlgoAPI_Common）后的体积必须为 0，确保侧开口方向无凸台或材料阻挡。
+    """
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
     from OCP.gp import gp_Ax2, gp_Dir
@@ -359,7 +446,16 @@ def reviewed_open_counterbore(data, shape, ids, context_ids):
 
 
 def reviewed_hole(data, shape, ids, kind):
-    """Validate the full geometry behind a user's counterbore or drill-bottom label."""
+    """校验人工确认的完整复合孔：平底沉孔（counterbore）或钻尖锥底盲孔（drill_point_blind_hole）。
+
+    参数：
+        data: 几何提取结果字典。
+        shape: OCCT 单实体。
+        ids: 人工确认归属该复合孔的全部面编号（圆柱壁 + 台阶平面或锥底面）。
+        kind: `'counterbore'` 或 `'drill_point_blind_hole'`。
+    返回：
+        (geometry_dict, component_roles_dict)；任何同轴度、面积闭合、端口开闭或实体封闭性不符均抛异常。
+    """
     faces = mapped(shape, TopAbs_FACE)
     records = {f['id']: f for f in data['faces']}
     cylinders = [i for i in ids if records[i]['surface_type'] == 'Cylinder']
@@ -442,9 +538,11 @@ def reviewed_hole(data, shape, ids, kind):
         if not close(sum(records[i]['area_mm2'] for i in cones),expected,max(1e-5,expected*1e-7)):
             raise ValueError('Cone bottom is incomplete')
         _open_end(data,shape,cylinders,point(mouth),group['radius'],d)
+        # 在钻尖顶点外侧沿轴线深入 1e-4 mm 采样，必须落于实体内部（TopAbs_IN）以确认盲孔底部封闭
         probe = [apex[j]+(1 if tip_t>joint else -1)*1e-4*d[j] for j in range(3)]
         if BRepClass3d_SolidClassifier(shape,gp_Pnt(*probe),1e-7).State() != TopAbs_IN:
             raise ValueError('Drill-bottom hole is not closed beyond the tip')
+        # 必须存在真实的圆柱面与圆锥面共享拓扑邻接边，避免把仅恰好同轴的分离特征误合并
         # Require a real shared cylinder/cone junction, not merely matching axes.
         if not any(set(records[i]['adjacent_face_ids']) & set(cones) for i in cylinders):
             raise ValueError('Cone bottom is disconnected from cylinder walls')
@@ -459,7 +557,14 @@ def reviewed_hole(data, shape, ids, kind):
 
 
 def apply_reviews(data, shape, review_path):
-    """Apply explicit human confirmations only to the bound, unchanged source face."""
+    """加载并应用绑定源文件哈希与面指纹的人工复核记录（cdcy.feature-review.v1）。
+
+    设计要点：
+        1. 先校验复核文件 schema 与 `source_sha256` 严格匹配，防止旧复核误用于修改后的 STEP；
+        2. 逐条验证每张面的解析指纹与完整几何约束，全部通过后再统一写回 `data['manufacturing']`
+           （全有或全无，避免中途报错导致数据结构半更新）；
+        3. 写回后调用 `relink_pmi` 重建 PMI 双向链接并刷新统计计数。
+    """
     path = Path(review_path)
     raw = json.loads(path.read_text(encoding='utf-8-sig'))
     if raw.get('schema') != 'cdcy.feature-review.v1':
@@ -611,7 +716,15 @@ def apply_reviews(data, shape, review_path):
 
 
 def match_faces(source_faces, target_faces):
-    """Only accept reciprocal unique signatures; ambiguity is never resolved by index."""
+    """通过双向唯一的解析面几何签名建立跨内核面映射（source_index -> target_index）。
+
+    为什么要这样处理：
+        Analysis Situs 导出的 BREP 与 Python OCP 直接读取同一 STEP 得到的面序号往往完全不同，
+        绝对不能按索引号直接对应；只有当源面 i 仅匹配目标面 j、且目标面 j 也仅被源面 i 匹配时
+        才接受映射，任何重名/对称歧义面均保留在 unresolved 中交由下游显式报告。
+    返回：
+        (matched_dict, unresolved_dict)。
+    """
     source = {i: signature(TopoDS.Face_s(source_faces.FindKey(i))) for i in range(1, source_faces.Extent()+1)}
     target = {i: signature(TopoDS.Face_s(target_faces.FindKey(i))) for i in range(1, target_faces.Extent()+1)}
     options = {}
@@ -631,6 +744,7 @@ def match_faces(source_faces, target_faces):
 
 
 def adjacency(shape):
+    """提取 OCCT 实体的无向面邻接对集合 `{(fa, fb)}`（基于共享边），用于校验 BREP 与 AAG 拓扑一致性。"""
     faces, edges = mapped(shape, TopAbs_FACE), mapped(shape, TopAbs_EDGE)
     incident = {i: set() for i in range(1, edges.Extent()+1)}
     for i in range(1, faces.Extent()+1):
@@ -641,6 +755,18 @@ def adjacency(shape):
 
 
 def load_candidates(data, shape, result_path):
+    """读取 Analysis Situs 探测结果并将候选面安全映射为 OCP 几何面号。
+
+    参数：
+        data: 几何提取结果字典。
+        shape: OCP 读取的 STEP 实体。
+        result_path: `analysis_situs_probe.ps1` 生成的 `result.json` 路径。
+    校验链：
+        STEP SHA-256 -> model.brep/aag.json 文件 SHA-256 -> BREP 与 AAG 面数量/邻接图/解析曲面类型一致
+        -> 双向唯一面签名跨内核映射。
+    返回：
+        (candidate_sets_by_cmd, face_mapping_metadata)。
+    """
     path = Path(result_path)
     raw = json.loads(path.read_text(encoding='utf-8-sig'))
     if raw['source_sha256'].lower() != data['source']['sha256'].lower():
@@ -683,6 +809,7 @@ def load_candidates(data, shape, result_path):
 
 
 def components(ids, neighbors, compatible=lambda a, b: True):
+    """在邻接图上按兼容谓词求连通分量，始终从最小未访问节点出发以保证分组顺序确定性。"""
     remaining = set(ids)
     groups = []
     while remaining:
@@ -700,6 +827,16 @@ def components(ids, neighbors, compatible=lambda a, b: True):
 
 
 def cylindrical_feature(ids, data, shape, is_hole):
+    """保守校验一组同轴等径圆柱面是否构成简单通孔、平底盲孔或圆柱轴段。
+
+    参数：
+        ids: 同轴等径且连通的圆柱面编号列表。
+        data: 几何提取结果字典。
+        shape: OCCT 实体。
+        is_hole: True 表示按孔（内壁）校验，False 表示按轴段（外壁）校验。
+    返回：
+        特征记录字典；若存在任何几何/拓扑疑点则将 status 置为 `needs_review` 并在 `issues` 中记录原因。
+    """
     faces = mapped(shape, TopAbs_FACE)
     records = {f['id']: f for f in data['faces']}
     edges = {e['id']: e for e in data['edges']}
@@ -715,6 +852,8 @@ def cylindrical_feature(ids, data, shape, is_hole):
         issues.append('not_a_single_solid')
     for i in ids:
         face = TopoDS.Face_s(faces.FindKey(i))
+        # OCCT 解析圆柱参数化法向（D1u × D1v）默认指向径向外侧，
+        # 因此实体内孔壁在 TopoDS_Face 上表现为 TopAbs_REVERSED，外圆柱轴面为 TopAbs_FORWARD。
         # Analytic cylinder D1 normal agrees with radial direction before face orientation.
         inward = face.Orientation().name == 'TopAbs_REVERSED'
         if inward != is_hole:
@@ -726,10 +865,13 @@ def cylindrical_feature(ids, data, shape, is_hole):
     for eid in sorted({e for i in ids for e in records[i]['edge_ids']}):
         edge = edges[eid]
         local_faces = set(edge['face_ids']) & set(ids)
+        # 跳过柱面组内部的共享拼接边（被组内两张圆柱面共用）
         if len(local_faces) == 2:
             continue
+        # 跳过整圆圆柱面的接缝边（seam edge，OCCT 中 IsClosed_s 为 True，对应 u=0 与 u=2π 接缝）
         if any(BRep_Tool.IsClosed_s(TopoDS.Edge_s(edge_shapes.FindKey(eid)), TopoDS.Face_s(faces.FindKey(i))) for i in local_faces):
             continue
+        # 跳过零长度退化边
         if edge['degenerated']:
             continue
         if edge.get('curve_type') != 'Circle' or not close(edge.get('radius_mm', 0), radius):
@@ -785,7 +927,15 @@ def cylindrical_feature(ids, data, shape, is_hole):
 
 
 def obround_slot(ids, data, shape):
-    """Recognize only two parallel semicircular ends and two straight tangent walls."""
+    """保守识别由两个平行半圆端壁与两块切向直壁组成的长圆通槽或平底长圆型腔。
+
+    参数：
+        ids: 来自槽腔候选面的连通面编号列表。
+        data: 几何提取结果字典。
+        shape: OCCT 单实体。
+    返回：
+        校验通过返回 `through_obround_slot` 或 `flat_bottom_obround_pocket` 特征字典，否则返回 None。
+    """
     records = {f['id']: f for f in data['faces']}
     cylinders = [i for i in ids if records[i]['surface_type'] == 'Cylinder']
     planes = [i for i in ids if records[i]['surface_type'] == 'Plane']
@@ -868,6 +1018,8 @@ def obround_slot(ids, data, shape):
                 return None
         if not adjacent:
             return None
+        # 布尔建模常把平底拆成多块共面子面，直接用 FaceClassifier 测中心点可能落不到单块子面内；
+        # 改用 3D 实体分类器沿轴线向端面外侧微偏 epsilon 探测材料内外（IN=封底，OUT=贯通开口）。
         # Boolean operations may split a planar floor into several faces.
         # Classify material just beyond the axial end instead of expecting
         # the center to lie inside every individual floor patch.
@@ -891,6 +1043,11 @@ def obround_slot(ids, data, shape):
 
 
 def group_features(data, shape, candidates):
+    """将 Analysis Situs 四类候选面按孔、轴、槽腔、圆角顺序聚类、验证并建立初始 PMI 关联。
+
+    说明：孔/轴优先消费同轴等径圆柱面，避免重复进入槽腔/圆角候选组；
+    未通过保守几何验证的连通组均保留为 `needs_review`，不强行归类。
+    """
     records = {f['id']: f for f in data['faces']}
     neighbors = {i: set(f['adjacent_face_ids']) for i, f in records.items()}
     features, assigned = [], set()
@@ -948,7 +1105,15 @@ def group_features(data, shape, candidates):
     return features
 
 
-def associate(data, shape, result_path):
+def associate(data, shape, result_path, *, include_candidates=False):
+    """特征关联主入口：串联跨内核面映射、保守特征聚类验证与 PMI 关联，返回 manufacturing 字典。
+
+    参数：
+        data: 几何提取结果字典（需满足 `data['shape_valid']` 为真）。
+        shape: OCCT 实体。
+        result_path: Analysis Situs 探针输出的 `result.json` 路径。
+        include_candidates: 是否在返回字典中保留原始 `candidate_face_ids`（生产规则需要）。
+    """
     if not data['shape_valid']:
         raise ValueError('Feature association requires valid geometry')
     sets, mapping = load_candidates(data, shape, result_path)
@@ -956,6 +1121,7 @@ def associate(data, shape, result_path):
     covered = {i for f in features for i in f['face_ids']}
     ungrouped = {cmd: sorted(ids-covered) for cmd, ids in sets.items()}
     return {'status': 'partial_feature_coverage', 'face_mapping': mapping, 'features': features,
+            **({'candidate_face_ids':{cmd:sorted(ids) for cmd,ids in sets.items()}} if include_candidates else {}),
             'candidate_faces_not_grouped': ungrouped,
             'unlinked_pmi_labels': [item['label'] for kind in ('dimensions','geometric_tolerances','datums')
                                    for item in data['pmi'][kind] if not item['feature_links']],

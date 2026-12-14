@@ -1,4 +1,22 @@
-"""Run the original ten models in isolation and compare only known reference features."""
+"""在隔离目录下对原始 10 件参考模型运行 AAGNet 评估，并生成离线三维复核网页。
+
+模块职责：
+    1. 调度隔离环境中的 `infer.py` 完成（或复用）10 件基准 STEP 零件的 AAGNet 推理；
+    2. 通过解析几何签名与邻接图一致性，将 AAGNet 面索引精确映射到 OCP 几何面号与 Analysis Situs 面号；
+    3. 在已知人工确认特征与现有程序自动验证特征上计算大类与面组一致率（不改动任何生产 JSON）；
+    4. 提供复核网页共享组件（`preview_mesh`、`review_panel`、`report` 及中文标签词典），
+       生成内嵌 CSS/JS 与三维网格数据的单文件离线 HTML 报告。
+
+输入：
+    - `data/output/batch/人工核对清单.md`：原始 10 件评估模型清单。
+    - `data/raw/2026/7-1/*.STEP` 与 `data/output/batch/models/*.json`：只读原始模型及参考特征。
+    - `--python`：AAGNet 推理专用解释器路径；`--reuse-predictions`：是否复用已有推理 JSON。
+
+输出：
+    - `<output>/models/*.aagnet.json`：附带面映射、预览网格与对比明细的试验 JSON。
+    - `<output>/summary.json`：汇总指标与生产文件 SHA-256 完整性记录。
+    - `<output>/report.html`：可离线打开的双视窗三维特征复核报告。
+"""
 import argparse
 import html
 import json
@@ -20,10 +38,19 @@ from aagnet.common import sha,read,write,unique_mapping
 
 
 def preview_mesh(shape,faces):
-    """Small display mesh only; all numeric evaluation uses the analytic shape."""
+    """为离线三维复核网页生成轻量三角显示网格（所有数值判定均基于解析 B-Rep，不用此网格）。
+
+    参数：
+        shape (TopoDS_Shape): 已导入的 OCCT 实体形状。
+        faces (TopTools_IndexedMapOfShape): 按 1-based 几何面号索引的面集合。
+
+    返回：
+        list[dict]: 逐面顶点数组与 0-based 三角形索引列表（每项带 `geometry_face_id`）。
+    """
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRep import BRep_Tool
     from OCP.TopLoc import TopLoc_Location
+    # 线偏转 0.25mm、角偏转 0.35rad，在控制单文件 HTML 体积的前提下保证曲面轮廓可读
     BRepMesh_IncrementalMesh(shape,0.25,False,0.35,True).Perform()
     result = []
     for i in range(1,faces.Extent()+1):
@@ -31,21 +58,24 @@ def preview_mesh(shape,faces):
         triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(faces.FindKey(i)),location)
         if triangulation is None:
             continue
+        # 必须应用面自带的 TopLoc_Location 局部变换，否则装配体或变换面顶点会错位
         transform = location.Transformation()
         points = []
         for j in range(1,triangulation.NbNodes()+1):
             p = triangulation.Node(j).Transformed(transform)
             points.append([round(p.X(),5),round(p.Y(),5),round(p.Z(),5)])
+        # OCCT 三角形顶点索引为 1-based，转为前端使用的 0-based 索引
         triangles = [[v-1 for v in triangulation.Triangle(j).Get()] for j in range(1,triangulation.NbTriangles()+1)]
         result.append({'geometry_face_id':i,'vertices':points,'triangles':triangles})
     return result
 
-# Broad category correspondences, not equivalence of machining processes.
-# In particular, circular_through_slot in MFInstSeg is an open semicircular
-# profile, not our closed obround through slot: it must not be mapped by name.
+# 特征大类对应表（仅用于评估口径对齐，不代表加工工艺等价）。
+# 特别注意：MFInstSeg 中的 circular_through_slot 是开口半圆槽，而非本项目的封闭长圆通槽，
+# 因此严禁按名称直接映射。
 CLASS_MAP = {'through_hole':'through_hole','flat_bottom_blind_hole':'blind_hole',
              'drill_point_blind_hole':'blind_hole','internal_fillet':'round',
              'external_fillet':'round','conical_chamfer':'chamfer'}
+# 各类加工特征、几何结构与模型类别的中文显示名称（同时注入复核网页前端）
 TYPE_ZH = {'through_hole':'圆通孔','internal_fillet':'内圆角','external_fillet':'外圆角',
            'conical_chamfer':'圆锥倒角','planar_chamfer':'平面倒角','counterbore':'完整沉孔','open_counterbore':'开口沉孔',
            'external_cylindrical_flange':'凸缘外圆','drill_point_blind_hole':'钻尖锥底盲孔',
@@ -60,8 +90,10 @@ TYPE_ZH.update(outer_profile='外轮廓', through_hole='贯通孔', blind_hole='
                unresolved_hole_candidate='未定孔候选', external_cylinder='外圆柱面',
                triangular_through_slot='三角形通槽', circular_through_slot='圆形通槽',
                chamfer='倒角', round='圆角', stock='毛坯面')
+# 特征复核状态码对应的中文文案
 STATUS_ZH = {'geometry_checks_passed':'几何检查通过（试验）','needs_review':'待人工复核',
              'hole_label_rejected':'孔标签已拒绝，外圆用途待复核','raw_neural_prediction':'原始网络建议'}
+# 孔类与通用几何约束保留复核原因的中文说明
 REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验证该非孔特征',
              'no_verified_inner_cylindrical_wall':'缺少可验证的内圆柱孔壁',
              'coaxial_diameter_step_requires_compound_feature_review':'存在同轴变径台阶，需按复合特征核对',
@@ -72,6 +104,7 @@ REASON_ZH = {'non_hole_feature_not_validated_by_these_constraints':'本轮未验
              'end_condition_unresolved':'端部开闭状态未确定',
              'not_a_simple_open_or_flat_bottom_hole':'不能验证为简单通孔或平底盲孔',
              'wall_boundary_not_at_axial_end':'边界未位于推定轴向端部'}
+# 圆角/倒角几何规则拒绝原因的中文说明
 FINISH_REASON_ZH={
     'Full cylinder is not a two-support fillet':'完整圆柱不能直接当作两侧相切的圆角',
     'Fillet needs two distinct tangent longitudinal supports':'未找到两个不同的、沿轴向相切的支撑面',
@@ -86,6 +119,16 @@ FINISH_REASON_ZH={
 
 
 def compare(data,prediction,source):
+    """完成跨引擎面号映射，并将预测结果与已知参考特征逐项比对。
+
+    参数：
+        data (dict): 生产批次生成的参考零件 JSON（含人工确认与自动验证特征）。
+        prediction (dict): AAGNet 原始预测或几何约束后的试验结果字典（本函数会就地补充映射、网格与比对明细）。
+        source (Path): 原始 STEP 文件路径，用于校验哈希并重新生成显示网格与解析面签名。
+
+    返回：
+        list[dict]: 逐条已知参考特征的比对结果行（包含逐面预测、完全匹配标志与最佳 IoU）。
+    """
     if sha(source)!=data['source']['sha256'] or prediction['source_sha256']!=data['source']['sha256']:
         raise ValueError('Source hash does not match the reference or prediction')
     applied = data['manufacturing']['review_application']
@@ -97,7 +140,7 @@ def compare(data,prediction,source):
         ref = {i:signature(TopoDS.Face_s(faces.FindKey(i))) for i in range(1,faces.Extent()+1)}
         mapping = unique_mapping({f['aagnet_face_index']:f['signature'] for f in prediction['faces']},ref)
         prediction['preview_mesh'] = preview_mesh(shape,faces)
-    # The reference was imported by this same maintained XDE extractor.
+    # 参考 JSON 由同一维护版 XDE 提取器生成，面数与无向面邻接对必须完全一致，防止跨引擎错配
     if len(ref)!=len(data['faces']):
         raise ValueError('Reference topology face count changed')
     graph_pairs = {tuple(sorted((mapping[a],mapping[b]))) for a,b in zip(*prediction['graph_edges']) if a!=b}
@@ -118,6 +161,7 @@ def compare(data,prediction,source):
             continue
         expected = CLASS_MAP.get(f['type'])
         ids = set(f['face_ids'])
+        # 平底盲孔在 MFInstSeg 口径下包含底面，因此将参考记录中的辅助底面并入比对集合
         if f['type']=='flat_bottom_blind_hole':
             ids.update(f['support_face_ids'])
         overlapping = [p for p in prediction['features'] if ids & set(p['geometry_face_ids'])]
@@ -147,6 +191,14 @@ def compare(data,prediction,source):
 
 
 def metrics(rows):
+    """汇总已知参考特征上的面级一致率与实例组完全匹配数。
+
+    参数：
+        rows (list[dict]): `compare()` 返回的比对明细列表（通常按参考来源过滤后传入）。
+
+    返回：
+        dict: 包含可映射特征数、逐面一致率、完全匹配组数与通过几何检查组数的指标字典。
+    """
     supported = [r for r in rows if r['expected_broad_class']]
     total = sum(r['face_total'] for r in supported)
     correct = sum(r['face_correct'] for r in supported)
@@ -161,7 +213,19 @@ def metrics(rows):
 
 
 def viewer_groups(model, prediction, baseline, previous):
-    # Preserve the numeric group offsets used by the comparison tables.
+    """组装三维复核视窗右侧特征列表与下拉框所需的全部分组数据。
+
+    参数：
+        model (dict): 汇总中单个模型的评估条目（含 `comparison` 参考特征列表）。
+        prediction (dict): 当前阶段的预测/约束结果。
+        baseline (dict | None): 原始 AAGNet 基线结果（单阶段评估时为 None）。
+        previous (dict | None): 上一轮试验结果（用于多阶段对照，可为 None）。
+
+    返回：
+        list[dict]: 保持“参考组在前、当前组紧随其后”顺序的特征组列表，
+        以保证报告表格里的定位按钮偏移量 `len(model["comparison"]) + ci` 精确对齐。
+    """
+    # 保持参考组在最前的索引偏移，表格里的“定位”按钮依赖该偏移量跳转到对应组
     groups = [dict(stage='reference', id=r['reference_id'], status='reference',
                    name=TYPE_ZH.get(r['reference_type'], r['reference_type']),
                    faces=r['geometry_face_ids']) for r in model['comparison']]
@@ -177,6 +241,16 @@ def viewer_groups(model, prediction, baseline, previous):
 
 
 def review_panel(index, compare_stages, previous):
+    """生成单个零件的三维复核交互面板 HTML 骨架（左侧视窗 + 右侧特征列表）。
+
+    参数：
+        index (int): 零件在当前页面中的序号，用于生成唯一 DOM ID。
+        compare_stages (bool): True 时渲染左右双视窗对比；False 时仅渲染单视窗。
+        previous (bool): 是否在着色模式下拉框中提供“上一轮面类别”选项。
+
+    返回：
+        str: 内嵌于报告或批量复核模板中的 HTML 片段。
+    """
     original = ('<div class="pane"><h3 class="heading">AAGNet 原始预测</h3>'
                 '<canvas aria-label="原始预测"></canvas><div class="legend"></div></div>'
                 if compare_stages else '')
@@ -211,6 +285,12 @@ def review_panel(index, compare_stages, previous):
 
 
 def report(summary,path):
+    """将评估汇总与逐零件三维网格渲染为可离线打开的单文件 HTML 复核报告。
+
+    参数：
+        summary (dict): 评估汇总字典（兼容原始 AAGNet 评估及各阶段几何约束对照评估）。
+        path (Path): 输出 HTML 文件路径。
+    """
     esc = lambda v:html.escape(str(v))
     manual = summary['human_reference_metrics']; auto = summary['automatic_reference_metrics']
     css = Path(__file__).with_name('feature_review.css').read_text(encoding='utf-8')
@@ -383,6 +463,7 @@ def report(summary,path):
                 content.append(f'<tr><td><button class="group-pick" data-viewer="{model_index}" data-group="{group_index}">定位面组</button></td><td>{esc(p["id"])} {esc(p["class"])}</td><td>{esc(p["analysis_situs_face_ids"])}</td><td>{esc(STATUS_ZH.get(p.get("status"),p.get("status")))}</td><td>{esc(reasons)}</td></tr>')
             content.append('</table></details>')
         content.append('</details>')
+    # 将 JSON 内嵌至 <script type="application/json">，转义 '<' 防止出现 '</script>' 破坏文档结构
     content.append('<script type="application/json" id="viewer-data">'+json.dumps(viewer_data,ensure_ascii=False).replace('<','\\u003c')+'</script>')
     content.append('<script type="application/json" id="review-labels">'+json.dumps(TYPE_ZH, ensure_ascii=False)+'</script>')
     content.append('</main><script>'+js+'</script></body></html>')
@@ -390,6 +471,7 @@ def report(summary,path):
 
 
 def main():
+    """命令行入口：批量对 10 件参考模型执行隔离推理、比对指标、完整性核验并生成报告。"""
     for stream in (sys.stdout,sys.stderr):
         stream.reconfigure(encoding='utf-8',errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)

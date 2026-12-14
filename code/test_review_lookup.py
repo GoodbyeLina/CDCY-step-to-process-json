@@ -1,9 +1,17 @@
+"""待复核面检索与批次筛选逻辑单元测试。
+
+覆盖模块：
+- `review_lookup`：`review_faces` 待复核面集合去重与反向编号映射、`select` 候选零件筛选规则，
+  以及缺失映射或重复/歧义面映射的显式异常拦截。
+"""
 import unittest
 
 from review_lookup import review_faces, select
 
 
 class ReviewLookupTests(unittest.TestCase):
+    """验证待复核面归并、优先级筛选及异常面映射防护。"""
+
     def test_unique_face_union_and_reverse_numbering(self):
         data = {'manufacturing': {
             'features': [{'status': 'needs_review', 'face_ids': [1,2]},

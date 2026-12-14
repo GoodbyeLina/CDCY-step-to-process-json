@@ -1,4 +1,10 @@
-"""Known CAD constructions exercise whole assemblies, dimensions and abstention."""
+"""扩展制造特征与薄板外轮廓识别单元测试。
+
+覆盖模块：
+- `aagnet.refine`：`extended_features=True` 扩展特征流水线与 `outer_profiles=True` 薄板外轮廓模式。
+- `aagnet.bores`：多级台阶通/盲孔、带钻尖台阶孔、锪孔及相交孔网的整体识别与尺寸测量。
+- `aagnet.prismatic`：矩形腔/通槽、开放台阶、多边形腔与多层复合型腔的识别、角色归属与弃权。
+"""
 import copy
 import math
 import unittest
@@ -15,11 +21,14 @@ import test_aagnet as fixtures
 
 
 class ExtendedFeatureTests(unittest.TestCase):
+    """通过已知 CAD 构造体验证扩展孔系与棱柱型腔/槽/台阶的识别、尺寸精度及边界弃权。"""
+
     fixture=fixtures.GeometryConstraintTests.fixture
     cut_hole=fixtures.GeometryConstraintTests.cut_hole
     drill_bottom_solid=fixtures.GeometryConstraintTests.drill_bottom_solid
 
     def recognize(self,solid):
+        """屏蔽神经标签与参考答案后运行扩展特征识别，同时断言输入只读、面归属不重叠且无虚构公差。"""
         data,shape,raw=self.fixture(solid)
         raw['features']=[]
         for f in raw['faces']:f['predicted_class']='stock'
@@ -33,15 +42,22 @@ class ExtendedFeatureTests(unittest.TestCase):
         return out
 
     def features(self,solid,kind):
+        """运行扩展特征识别并筛选出指定类别的特征列表。"""
         return [f for f in self.recognize(solid)['features'] if f['class']==kind]
 
     def cut_box(self,solid,p,size):
+        """在指定实体中布尔切除给定原点与长宽高的长方体。"""
         return BRepAlgoAPI_Cut(solid,BRepPrimAPI_MakeBox(gp_Pnt(*p),*size).Shape()).Shape()
 
-    def stock(self):return BRepPrimAPI_MakeBox(40,40,20).Shape()
+    def stock(self):
+        """构造标准的 40×40×20 长方体毛坯。"""
+        return BRepPrimAPI_MakeBox(40,40,20).Shape()
 
     def unify(self,solid):
+        """合并实体上的同域共面与共线边，模拟清理后的 B-Rep 拓扑。"""
         u=ShapeUpgrade_UnifySameDomain(solid,True,True,False);u.Build();return u.Shape()
+
+    # --- 多级台阶孔、锪孔与相交孔网识别 ---
 
     def test_three_diameter_through_bore_has_one_assembly(self):
         solid=BRepPrimAPI_MakeBox(40,40,30).Shape()
@@ -72,6 +88,7 @@ class ExtendedFeatureTests(unittest.TestCase):
         self.assertEqual(len(fs[0]['component_roles']['flat_bottom']),1)
 
     def countersunk(self,blind=False):
+        """在标准毛坯上构造通孔或平底盲孔型 90° 锥口锪孔实体。"""
         solid=self.cut_hole(self.stock(),20,20,4 if blind else -1,3,22)
         cone=BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(20,20,17),gp_Dir(0,0,1)),3,6,3).Shape()
         return BRepAlgoAPI_Cut(solid,cone).Shape()
@@ -110,6 +127,8 @@ class ExtendedFeatureTests(unittest.TestCase):
         solid=self.stock()
         for x in (14,20):solid=self.cut_hole(solid,x,20,-1,3,22)
         self.assertFalse(self.features(solid,'intersecting_hole_network'))
+
+    # --- 矩形腔/通槽、开放台阶、多边形腔与多层复合腔识别 ---
 
     def test_rectangular_pocket_dimensions_and_exact_membership(self):
         solid=self.cut_box(self.stock(),(10,12,14),(20,16,8))
@@ -177,6 +196,8 @@ class ExtendedFeatureTests(unittest.TestCase):
         self.assertEqual(len(fs[0]['geometry']['cells']),2)
         self.assertEqual(len(fs[0]['component_roles']['floors']),2)
 
+    # --- 边界干扰弃权、排除面保护与刚体变换不变性 ---
+
     def test_plain_stock_and_external_boss_are_not_closed_pockets(self):
         self.assertFalse(any(f['class'] in PRISMATIC_TYPES for f in self.recognize(self.stock())['features']))
         boss=BRepPrimAPI_MakeBox(gp_Pnt(10,10,20),20,20,6).Shape()
@@ -209,14 +230,18 @@ class ExtendedFeatureTests(unittest.TestCase):
 
 
 class PlateProfileTests(unittest.TestCase):
+    """验证薄板外轮廓模式（`outer_profiles=True`）下的内外环分离、纯几何识别、防误合并与向后兼容。"""
+
     fixture = fixtures.GeometryConstraintTests.fixture
     cut_hole = fixtures.GeometryConstraintTests.cut_hole
     cut_box = ExtendedFeatureTests.cut_box
 
     def plate(self):
+        """构造标准的 40×30×3 薄板毛坯实体。"""
         return BRepPrimAPI_MakeBox(40, 30, 3).Shape()
 
     def process(self, solid, *, all_stock=False):
+        """以 `outer_profiles=True` 运行约束引擎（可选清空全部神经预测），校验输入不变且面归属无重叠。"""
         data, shape, raw = self.fixture(solid)
         data['manufacturing'] = {'features': 'reference labels must not be used'}
         if all_stock:
@@ -229,6 +254,8 @@ class PlateProfileTests(unittest.TestCase):
         owned = [i for f in result['features'] for i in f['geometry_face_ids']]
         self.assertEqual(len(owned), len(set(owned)))
         return result['features']
+
+    # --- 外轮廓与内孔/通槽分离及无种子纯几何识别 ---
 
     def test_concave_outer_arc_and_inner_hole_are_separate(self):
         part = self.cut_hole(self.plate(), 20, 0, -1, 5, 5)
@@ -274,6 +301,8 @@ class PlateProfileTests(unittest.TestCase):
         self.assertEqual(profile['geometry']['inner_loop_count'], 2)
         self.assertAlmostEqual(profile['geometry']['perimeter_mm'], 140)
         self.assertTrue(all(not f['source_proposal_ids'] for f in features))
+
+    # --- 开口槽归属冲突拦截、歧义薄板弃权与旧版模式兼容 ---
 
     def test_open_slot_ownership_prevents_outer_merge(self):
         part = self.cut_box(self.plate(), (10,12,-1), (12,20,5))
